@@ -25,6 +25,13 @@ class QuestionOptionTests(unittest.TestCase):
                     self.assertEqual(extract_option(response), letter)
                     self.assertEqual(extract_option_letter(response), letter)
 
+    def test_only_accepts_valid_option_lines(self):
+        self.assertIsNone(extract_option("This is a building.", 3))
+        self.assertIsNone(extract_option("a", 3))
+        self.assertIsNone(extract_option("A building.", 3))
+        self.assertIsNone(extract_option("Option: [D]", 3))
+        self.assertEqual(extract_option("Option: [C]\nConfidence: [4]", 3), "C")
+
     def test_answer_prefix_and_indented_options(self):
         question = "**Question:** Where?\nchoose:\nAnswer: A. Here\n    B. There"
         self.assertEqual(detect_num_options(question), 2)

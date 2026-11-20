@@ -15,6 +15,7 @@ STRIVE 场景下，AgenticRetrievalContext 会复用 plan、候选池和语义�
 不同 variant_id 只做窗口过滤、轻微扰动、rerank 和最终帧组合，减少重复 I/O。
 """
 
+from collections import Counter
 import base64
 import hashlib
 import json
@@ -224,33 +225,28 @@ class _FrameCache:
 
 # 把最终选中的原始帧编码成 base64 JPEG。
 # 这些字符串会作为 image_url 输入发给 VLM。
-def _encode_indices(video_path: str, indices: list[int], total_frames: int, fps: float, frame_cache: _FrameCache | None = None) -> list[str]:
-    if frame_cache is not None:
-        frames = []
+def _encode_indices(video_path: str, indices: list[int], total_frames: int, fps: float, frame_cache: _FrameCache | None = None) -> tuple[list[str], list[int]]:
+    def encode(read):
+        frames, encoded_indices = [], []
         for idx in indices:
-            frame = frame_cache.read(idx)
+            frame = read(idx)
             if frame is None:
                 continue
             frame = _add_timestamp_watermark(frame, idx, total_frames, fps)
             ok, buf = cv2.imencode(".jpg", frame)
             if ok:
                 frames.append(base64.b64encode(buf).decode("utf-8"))
-        return frames
+                encoded_indices.append(idx)
+        return frames, encoded_indices
 
-    with _VIDEO_DECODE_SEMAPHORE:
-        with get_video_read_lock(video_path):
-            video = cv2.VideoCapture(video_path)
-            frames = []
-            for idx in indices:
-                frame = _read_frame(video, idx)
-                if frame is None:
-                    continue
-                frame = _add_timestamp_watermark(frame, idx, total_frames, fps)
-                ok, buf = cv2.imencode(".jpg", frame)
-                if ok:
-                    frames.append(base64.b64encode(buf).decode("utf-8"))
+    if frame_cache is not None:
+        return encode(frame_cache.read)
+    with _VIDEO_DECODE_SEMAPHORE, get_video_read_lock(video_path):
+        video = cv2.VideoCapture(video_path)
+        try:
+            return encode(lambda idx: _read_frame(video, idx))
+        finally:
             video.release()
-            return frames
 
 
 # 把候选帧编码成小尺寸缩略图。
@@ -440,6 +436,7 @@ def make_retrieval_plan(
             messages=[{"role": "user", "content": content}],
             timeout=90,
             max_tokens=280,
+            stage='planner',
         )
         # 从 VLM 回复中提取 JSON 对象。
         parsed = _extract_json_object(result.choices[0].message.content)
@@ -670,15 +667,15 @@ def vlm_rerank(
     thumbnails: list[dict],        # 候选缩略图列表，每个元素包含 frame_idx、timestamp、base64 编码的图像
     top_k: int = 12,               # 返回的证据帧数量，默认12个
 ) -> tuple[list[int], dict[str, Any]]:
-    # 初始化元信息，包括是否启用、原始响应、错误信息
-    info = {"enabled": False, "raw": None, "error": None}
-    # 检查输入参数是否有效
+    candidates = [item["frame_idx"] for item in thumbnails]
+    info = {"enabled": False, "raw": None, "error": None, "candidate_indices": candidates}
     if client is None or not thumbnails:
         return [], info
+    allowed = set(candidates)
 
     prompt = (
         "You are selecting evidence frames for drone-video question answering.\n"
-        "The images are candidate frames in chronological order. Select the frame_idx values that are most useful evidence.\n"
+        "The images follow the order of the candidate list. Return listed video frame_idx values, never image positions.\n"
         "Prefer frames that directly support answering the question, but keep path/context diversity.\n"
         "Return ONLY JSON: {\"selected_frame_indices\": [int, ...], \"reason\": \"brief\"}\n\n"
         f"Category: {qa_category}\n"
@@ -699,25 +696,20 @@ def vlm_rerank(
             messages=[{"role": "user", "content": content}],
             timeout=120,
             max_tokens=240,
+            stage='rerank',
         )
-        # result.choices[0]：取第一个回答
-        # message.content：模型输出的原始文本
-        raw = result.choices[0].message.content
-        info["enabled"] = True         # 标记：VLM 调用成功
-        info["raw"] = raw              # 把模型原始回答存到日志/信息里，方便调试
-        # _extract_json_object 是工具函数：从文本里自动截取 JSON 字符串
-        parsed = _extract_json_object(raw) or {}
-        # 从解析后的 JSON 里，取出模型选中的帧序号列表
-        selected = parsed.get("selected_frame_indices", [])
-        # 确保模型选中的帧序号在有效范围内
-        #x["frame_idx"] for x in thumbnails：从候选缩略图列表里提取所有帧序号
-        # max((x["frame_idx"] for x in thumbnails), default=-1) + 1：找到所有帧序号中的最大值，加1
-        # _coerce_frame_indices 是工具函数：确保帧序号在有效范围内，避免超出视频范围。过滤掉超出范围的索引，确保索引是非负整数，去重
-        selected = _coerce_frame_indices(selected, max((x["frame_idx"] for x in thumbnails), default=-1) + 1)
-        return selected[:top_k], info
     except Exception as exc:
         info["error"] = str(exc)
         return [], info
+    raw = result.choices[0].message.content
+    info.update(enabled=True, raw=raw)
+    selected = (_extract_json_object(raw) or {}).get("selected_frame_indices")
+    if not isinstance(selected, list):
+        return [], info
+    # Only exact IDs of thumbnails actually submitted can seed rerank neighbors.
+    hits = dict.fromkeys(idx for idx in selected if type(idx) is int and idx in allowed)
+    return list(hits)[:top_k], info
+
 
 #去除相邻过近的索引，保证相邻索引的差值至少为 min_gap
 def _dedupe_close(indices: list[int], min_gap: int) -> list[int]:
@@ -860,17 +852,9 @@ def compose_frame_budget(
     variant_id: int = 0,                # STRIVE 变体 ID，用于帧位置小扰动
     start_ratio: float = 0.0,           # 有效窗口开始比例
     end_ratio: float = 1.0,             # 有效窗口结束比例
-) -> list[int]:
-    try:
-        total_frames = int(total_frames)
-    except (TypeError, ValueError):
-        return []
-    try:
-        n_frames = int(n_frames)
-    except (TypeError, ValueError):
-        return []
+) -> tuple[list[int], dict[int, str]]:
     if total_frames <= 0 or n_frames <= 0:
-        return []
+        return [], {}
     start_ratio, end_ratio = _normalize_ratio_window(start_ratio, end_ratio)
 
     # 清洗并过滤候选帧，确保它们在有效窗口内。
@@ -920,22 +904,22 @@ def compose_frame_budget(
     # 从扰动后的 rerank 命中帧里保留一部分
     rerank_pick = _limit_evenly(rerank_variant_hits, q_rerank + shift)[shift:]
 
-    # 合并顺序：锚点 -> 全局覆盖 -> 场景变化 -> 语义召回 -> VLM 重排。
-    selected = []
-    selected.extend(anchor_pick)
-    selected.extend(global_pick)
-    selected.extend(scene_pick)
-    selected.extend(semantic_pick)
-    selected.extend(rerank_pick)
-
-    # 对 rerank 高价值帧补充前后邻域，给模型一点局部上下文。
+    # A frame can occur in several pools. Credit the first source that supplies it.
     window_start, window_end = _frame_window_bounds(total_frames, start_ratio, end_ratio)
-    #遍历 VLM 精挑的前 4 个最优帧
-    for idx in rerank_pick[:4]:
-        # 计算上下文间隔：至少 1 帧，默认取总帧数的 1/160
-        context_gap = max(1, total_frames // 160)
-        # 补充上下文帧
-        selected.extend([max(window_start, idx - context_gap), min(window_end, idx + context_gap)])
+    context_gap = max(1, total_frames // 160)
+    neighbors = [
+        neighbor
+        for idx in rerank_pick[:4]
+        for neighbor in (max(window_start, idx - context_gap), min(window_end, idx + context_gap))
+    ]
+    sources = {}
+    for source, indices in (
+        ("anchors", anchor_pick), ("global", global_pick), ("scene_change", scene_pick),
+        ("semantic", semantic_pick), ("rerank", rerank_pick), ("rerank_neighbor", neighbors),
+    ):
+        for idx in indices:
+            sources.setdefault(idx, source)
+    selected = list(sources)
     # 确保所有帧都在有效窗口内。
     selected = _filter_indices_by_ratio(selected, total_frames, start_ratio, end_ratio)
     window_span = max(1, window_end - window_start + 1)
@@ -953,6 +937,7 @@ def compose_frame_budget(
         # 确保候选帧与已选帧之间的间隔大于 min_gap
         if all(abs(idx - existing) >= min_gap for existing in selected):
             selected.append(idx)
+            sources[idx] = 'filler'
 
     if len(selected) < n_frames:
         for idx in _uniform_indices(total_frames, n_frames * 2, start_ratio, end_ratio):
@@ -960,8 +945,10 @@ def compose_frame_budget(
                 break
             if idx not in selected:
                 selected.append(idx)
+                sources[idx] = 'filler'
 
-    return _limit_evenly(selected, n_frames)
+    selected = _limit_evenly(selected, n_frames)
+    return selected, {idx: sources[idx] for idx in selected}
 
 
 # Agentic 共享上下文。
@@ -1196,7 +1183,7 @@ class AgenticRetrievalContext:
         )
 
         # 最终帧预算组合：把全局覆盖、场景变化、语义召回、rerank、锚点帧合并为 n_frames。
-        selected_indices = compose_frame_budget(
+        selected_indices, frame_sources = compose_frame_budget(
             pools=windowed_pools,
             semantic_hits=windowed_semantic_hits,
             rerank_hits=rerank_hits,
@@ -1212,7 +1199,7 @@ class AgenticRetrievalContext:
             f"indices={selected_indices}"
         )
         # 根据最终选中的序号，取出高清帧并转 Base64 字符串
-        frames = _encode_indices(
+        frames, selected_indices = _encode_indices(
             self.video_path,
             selected_indices,
             self.meta["total_frames"],
@@ -1241,6 +1228,7 @@ class AgenticRetrievalContext:
             "n_frames_requested": n_frames,
             "n_frames_returned": len(frames),
             "selected_indices": selected_indices,
+            "actual_evidence_mix": dict(Counter(frame_sources[idx] for idx in selected_indices)),
             "selected_timestamps": [idx / self.meta["fps"] if self.meta["fps"] > 0 else 0.0 for idx in selected_indices],
             "window_frame_bounds": [window_start_idx, window_end_idx],
             "selected_within_window": selected_within_window,

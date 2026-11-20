@@ -8,7 +8,7 @@ const { test } = require('node:test');
 
 const html = fs.readFileSync(path.join(__dirname, '../templates/dashboard.html'), 'utf8');
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
-const renderQA = script.slice(script.indexOf('function renderQA('), script.indexOf('function renderFrames('));
+const renderQA = script.slice(script.indexOf('function renderOptionLogprobs('), script.indexOf('function renderFrames('));
 const renderRunStatus = script.slice(script.indexOf('function renderRunStatus()'), script.indexOf('function renderLatestCompleted()'));
 const helpers = script.slice(script.indexOf('function parseQuestion('));
 const elements = { 'qa-body': {}, 'qa-badge': {}, 'run-status': {} };
@@ -19,6 +19,16 @@ const screenshotQuestion = 'Question: If you choose to fly above the rooftops, c
   'Choices: A. I can complete the task but will not see the shopfronts directly.\n' +
   'B. I can complete the task because it offers a faster route.\n' +
   'C. I cannot complete the task because the final destination is at street level.';
+
+test('shows each vote and all scores including zero', () => {
+  const scores = context.renderOptionLogprobs([
+    {round: 1, vote: 2, values: {A: 0, B: -1.23456, C: null}},
+    {round: 2, vote: 1, values: null}
+  ]);
+  assert.match(scores, /第 1 轮 · 第 2 票/);
+  assert.match(scores, /A 0.000 · B -1.235 · C —/);
+  assert.match(scores, /第 2 轮 · 第 1 票.*未获取/);
+});
 
 test('Choices: A stays in the options, not the question stem', () => {
   const parsed = context.parseQuestion(screenshotQuestion);

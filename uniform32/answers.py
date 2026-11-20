@@ -1,19 +1,18 @@
-"""仅解析模型回答中的 A–G 选项，不导入 Agentic/STRIVE。"""
+"""Extract the model's answer without mistaking prose for an option."""
 
 import re
 
+_EXPLICIT_OPTION = re.compile(r"(?im)^[ \t]*Option[ \t]*:[ \t]*(?:\[([A-G])[ \t]*\]|([A-G]))[ \t]*$")
+_BARE_OPTION = re.compile(r"(?m)^[ \t]*(?:\[([A-G])[ \t]*\]|([A-G]))[ \t]*$")
 
-def extract_option(text: str) -> str | None:
-    """
-    从模型输出中提取选项字母（A-G）。
-    支持格式：'Option: [A]' / 'Option: A' / 单独字母行
-    """
-    # 优先匹配标准格式
-    m = re.search(r'Option\s*:\s*\[?\s*([A-Ga-g])\s*\]?', text, re.IGNORECASE)
-    if m:
-        return m.group(1).upper()
-    # 退化匹配：独立字母
-    m = re.search(r'\b([A-Ga-g])\b', text)
-    if m:
-        return m.group(1).upper()
-    return None
+
+def extract_option(text: str, num_options: int = 7) -> str | None:
+    """Accept a labeled answer or a standalone uppercase letter on its own line."""
+    if not isinstance(text, str):
+        return None
+    text = text.replace("\r\n", "\n")
+    match = _EXPLICIT_OPTION.search(text) or _BARE_OPTION.search(text)
+    if not match:
+        return None
+    letter = (match[1] or match[2]).upper()
+    return letter if ord(letter) - ord("A") < num_options else None

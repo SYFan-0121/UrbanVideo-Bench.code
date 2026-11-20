@@ -517,6 +517,18 @@ function renderFramePreview(frames) {
   slideshowTimer = setInterval(draw, 350);
 }
 
+function renderOptionLogprobs(records) {
+  if (!records?.length) return '';
+  const cards = records.map(({round, vote, values}) => {
+    const scores = values
+      ? Object.entries(values).map(([letter, score]) =>
+        esc(letter) + ' ' + (Number.isFinite(score) ? score.toFixed(3) : '—')).join(' · ')
+      : '未获取';
+    return '<label>第 ' + esc(round) + ' 轮 · 第 ' + esc(vote) + ' 票</label><span>' + scores + '</span>';
+  }).join('');
+  return '<div class="kv" style="margin-top:14px"><label>选项 logprob</label><span>答案位置 · 自然对数</span>' + cards + '</div>';
+}
+
 function renderQA(d) {
   const body = document.getElementById('qa-body');
   setText('qa-badge', d.qa_idx == null ? '#-' : `#${d.qa_idx}`);
@@ -540,12 +552,14 @@ function renderQA(d) {
     <div class="question-text">${esc(parsed.stem)}</div>
     <div class="options">${optionsHtml || '<div class="empty">未解析到选项</div>'}</div>
     ${model ? `<div class="verdict ${isHit ? 'ok' : 'bad'}">模型选择 ${esc(model || '-')}，正确答案 ${esc(correct || '-')}，${isHit ? '本题回答正确' : '本题回答错误'}</div>` : '<p class="answer-status" role="status">等待模型回答</p>'}
+    ${renderOptionLogprobs(d.logprob_option)}
   `;
 }
 
 function renderFrames(d) {
   const frames = d.frames || [];
-  setText('frames-badge', `${frames.length} 帧`);
+  const actualCount = d.retrieval_summary?.actual_frame_count ?? d.retrieval_summary?.selected_indices?.length;
+  setText('frames-badge', `${frames.length || actualCount || 0} 帧`);
   const body = document.getElementById('frames-body');
   if (!frames.length) {
     body.innerHTML = '<div class="empty">历史记录不保存 base64 帧；可通过视频和检索元信息回看</div>';
@@ -568,6 +582,10 @@ function renderAgentic(d) {
   const semantic = summary?.semantic || {};
   const rerank = summary?.rerank || {};
   const selected = summary?.selected_indices || [];
+  const evidenceMix = summary?.actual_evidence_mix;
+  const actualCount = summary?.actual_frame_count ?? selected.length;
+  const evidenceText = evidenceMix ? formatEvidenceMix(evidenceMix)
+    : actualCount ? '共 ' + esc(actualCount) + ' 帧（旧记录未保存来源）' : '—';
   const windowText = summary?.start_ratio != null ? `[${Number(summary.start_ratio).toFixed(2)}, ${Number(summary.end_ratio).toFixed(2)}]` : '-';
   body.innerHTML = `
     <div class="timeline">
@@ -575,12 +593,12 @@ function renderAgentic(d) {
       ${step(2, '候选池构建', '构建 global、scene_change、anchors、tail 多路候选池，并复用 FrameCache。', 'done')}
       ${step(3, '语义召回', `embedding backend=${semantic.backend || '-'}, enabled=${semantic.enabled === true}`, semantic.enabled ? 'done' : 'active')}
       ${step(4, 'VLM 重排', `候选缩略图证据排序，enabled=${rerank.enabled === true}`, rerank.enabled ? 'done' : 'active')}
-      ${step(5, '最终帧预算', `窗口 ${windowText}，已选 ${selected.length} 帧，variant_count=${summary?.variant_count ?? '-'}`, selected.length ? 'done' : 'active')}
+      ${step(5, '最终帧预算', `窗口 ${windowText}，已选 ${actualCount} 帧，variant_count=${summary?.variant_count ?? '-'}`, selected.length ? 'done' : 'active')}
     </div>
     <div class="kv" style="margin-top:14px">
       <label>视觉目标</label><span>${listText(plan.visual_targets)}</span>
       <label>检索词</label><span>${listText(plan.query_terms)}</span>
-      <label>证据配比</label><span>${formatEvidenceMix(plan.evidence_mix || {})}</span>
+      <label>证据配比</label><span>${evidenceText}</span>
       <label>选中帧号</label><span>${selected.slice(0, 32).map(x => esc(x)).join(', ') || '-'}</span>
     </div>`;
 }
@@ -652,7 +670,9 @@ function formatEvidenceMix(mix) {
     global: '全局覆盖',
     scene_change: '场景变化',
     semantic: '语义召回',
-    rerank: 'VLM重排',
+    rerank: 'VLM 重排',
+    rerank_neighbor: '重排邻帧',
+    filler: '均匀补帧',
     anchors: '锚点帧',
     tail: '尾段帧',
     global_dense: '密集候选'

@@ -538,7 +538,7 @@ def detect_num_options(question: str) -> int:
     return max((ord(letter.upper()) - ord('A') + 1 for letter in letters), default=5)
 
 
-def build_prompt(qa_category: str, question: str) -> str:
+def build_prompt(qa_category: str, question: str, num_options: int | None = None) -> str:
     """
     根据问题类别构建完整的 Prompt。
 
@@ -550,7 +550,7 @@ def build_prompt(qa_category: str, question: str) -> str:
         完整的 prompt 字符串，可直接用于 API 调用
     """
     category_hint = CATEGORY_PROMPTS.get(qa_category, DEFAULT_HINT)
-    suffix = ANSWER_SUFFIX.format(last_option=chr(ord('A') + detect_num_options(question) - 1))
+    suffix = ANSWER_SUFFIX.format(last_option=chr(ord('A') + (num_options if num_options is not None else detect_num_options(question)) - 1))
 
     prompt = (
         BASE_PREFIX

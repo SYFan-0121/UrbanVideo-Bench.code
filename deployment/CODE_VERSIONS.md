@@ -87,3 +87,11 @@ Python 检查覆盖全部 16 类的两种模式、16 帧参数、STRIVE 采样�
 服务器当前 SSH 环境无法调用 Git；文件部署后的实际提交与校验值记录在 `D:\VLM\syf\code-backups\agentic-16class-20261029-deployed.json`。查询部署版本时以此记录及源码校验值为准，不将服务器原有 `.git/HEAD` 作为更新成功的依据。
 
 切换旧版可在独立检出目录使用标签 `agentic-12class-original-20261029`；新版使用标签 `agentic-16class-20261029`。两个标签都保留完整源码历史。
+
+## 重排校验与实验记录（2026-11-20）
+
+- 已完成的 agentic16 结果对应旧实验流程。新版本只接受本次提交给重排模型的帧号，记录候选列表，并统计最终成功编码的证据帧来源。
+- Agentic CSV 的 RawOutput 和 VoteHistory 按轮次、票次记录。ImagesSent 汇总应用发出的全部 VLM 请求用图，包含规划、重排、定位和最终回答。AnswerImagesSent 仅统计回答，ElapsedSeconds 记录单题用时。
+- 本地 Qwen 的新 RUN_ID 自动采集 logprob_option。它在模型输出选项的位置，对本题有效选项记录全词表归一化后的自然对数概率。保留可用的同位置单 token 值。旧实验和无法对齐的选项留空。logprob 不参与 STRIVE 投票。
+- 均匀基准从 uniform32 目录执行 python launch.py run_uniform32.py --n-frames 16 --run-id <RUN_ID>。也可传 8，默认 32，续跑时传原帧数及 --resume。
+- Quadro RTX 8000 无原生 BF16 支持。两套实验继续使用同一 FP16 服务。

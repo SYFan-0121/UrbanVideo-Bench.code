@@ -71,6 +71,17 @@ def _with_mimo_system_message(messages):
     return [{"role": "system", "content": MIMO_SYSTEM_PROMPT}] + messages
 
 
+def option_logprobs_request(client, num_options):
+    """The local server accepts an option count; cloud providers keep their usual request format."""
+    if num_options and urlparse(str(getattr(client, "base_url", ""))).hostname in {"127.0.0.1", "localhost", "::1"}:
+        return {"extra_body": {"logprobs": True, "option_count": num_options}}
+    return {}
+
+
+def read_option_logprobs(response):
+    return (getattr(response, "model_extra", None) or {}).get("logprob_option")
+
+
 def vlm_chat_completion(client, model, messages, timeout=None, max_tokens=None, **kwargs):
     """
     Call chat.completions with provider-specific compatibility handling.

@@ -46,6 +46,27 @@ class ServiceContractTests(unittest.TestCase):
         self.assertEqual(generate.call_args.kwargs["temperature"], 0.6)
         self.assertEqual(generate.call_args.kwargs["max_new_tokens"], 24)
 
+    def test_option_logprobs_only_when_requested(self):
+        scores = {"A": -0.5, "B": -3.0, "C": -9.0}
+        with patch.object(service, "_generate", return_value=("Option: [A]", 12, 4, "stop", scores)):
+            response = self.client.post("/v1/chat/completions", json=dict(self.payload, logprobs=True, option_count=3))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["logprob_option"], scores)
+        self.assertEqual(self.client.post("/v1/chat/completions", json=dict(self.payload, logprobs=True)).status_code, 400)
+
+    def test_answer_token_logprobs_use_full_vocabulary(self):
+        vocab = {0: "Option: [", 1: "A", 2: "B", 3: "C", 4: "]", 5: "some other token"}
+        tokenizer = SimpleNamespace(
+            decode=lambda ids, **kw: "".join(vocab[i] for i in ids),
+            encode=lambda text, **kw: [i for i, token in vocab.items() if token == text],
+        )
+        raw = service.torch.tensor([[0., 4., 2., 1., 0., 5.]])
+        scores = service._score_options(tokenizer, service.torch.tensor([0, 1, 4]), [raw * 0, raw, raw * 0],
+                                        "Option: [A]", 3)
+        expected = service.torch.log_softmax(raw[0], dim=-1)
+        self.assertEqual(scores, {label: expected[i].item() for i, label in enumerate("ABC", 1)})
+        self.assertLess(sum(service.math.exp(v) for v in scores.values()), 1)
+
     def test_rejects_incompatible_requests(self):
         for extra, code in [
             ({"model": "wrong"}, 404), ({"stream": True}, 400),

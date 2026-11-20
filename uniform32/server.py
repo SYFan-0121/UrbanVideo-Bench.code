@@ -403,7 +403,7 @@ def _strategy_from_item(item: dict[str, Any]) -> str | None:
     return None
 
 
-def row_to_item(row: sqlite3.Row) -> dict[str, Any]:
+def row_to_item(row: sqlite3.Row, include_details: bool = False) -> dict[str, Any]:
     item = {
         "run_id": row["run_id"] if "run_id" in row.keys() else DEFAULT_RUN_ID,
         "qa_idx": row["qa_idx"],
@@ -425,6 +425,9 @@ def row_to_item(row: sqlite3.Row) -> dict[str, Any]:
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
+    if include_details:
+        payload = _json_loads(row["raw_json"], {}) or {}
+        item["logprob_option"] = payload.get("logprob_option")
     return normalize_payload(item, include_frames=False)
 
 
@@ -524,7 +527,7 @@ def db_latest_completed(run_id: str | None = None) -> dict[str, Any]:
         row = conn.execute(
             "SELECT * FROM qa_results ORDER BY updated_at DESC LIMIT 1"
         ).fetchone()
-    return row_to_item(row) if row else {}
+    return row_to_item(row, include_details=True) if row else {}
 
 
 def db_categories(run_id: str | None = None) -> list[str]:
@@ -728,7 +731,7 @@ def get_history_item(qa_idx):
         row = conn.execute("SELECT * FROM qa_results WHERE qa_idx = ?", (qa_idx,)).fetchone()
     if not row:
         return jsonify({"error": "not found"}), 404
-    return jsonify(row_to_item(row))
+    return jsonify(row_to_item(row, include_details=True))
 
 
 @app.route("/update", methods=["POST"])

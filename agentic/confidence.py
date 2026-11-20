@@ -22,7 +22,8 @@ import hashlib
 from collections import Counter
 from openai import OpenAI
 from prompts import build_prompt, detect_num_options
-from vlm_api import vlm_chat_completion
+from answers import extract_option
+from vlm_api import option_logprobs_request, read_option_logprobs, vlm_chat_completion
 
 
 def _console_log(qa_idx, message):
@@ -139,25 +140,6 @@ def get_sampling_variants(start_ratio: float, end_ratio: float, qa_category: str
 
 # ────────────────────────────────────────────────────────────
 # 3. 从模型回答中提取选项字母
-# ────────────────────────────────────────────────────────────
-# 从模型回复中提取 A-G 选项。
-# 模型输出格式不稳定，所以这里兼容多种写法。
-def extract_option(text: str) -> str | None:
-    """
-    从模型输出中提取选项字母（A-G）。
-    支持格式：'Option: [A]' / 'Option: A' / 单独字母行
-    """
-    # 优先匹配标准格式
-    m = re.search(r'Option\s*:\s*\[?\s*([A-Ga-g])\s*\]?', text, re.IGNORECASE)
-    if m:
-        return m.group(1).upper()
-    # 退化匹配：独立字母
-    m = re.search(r'\b([A-Ga-g])\b', text)
-    if m:
-        return m.group(1).upper()
-    return None
-
-
 # ────────────────────────────────────────────────────────────
 # 4. 从模型回答中提取自评分 δ_self
 # ────────────────────────────────────────────────────────────
@@ -293,6 +275,8 @@ def confident_answer(
     emit_to_dashboard_func=None,
     dashboard_payload=None,
     qa_idx=None,
+    vote_history=None,
+    collect_logprobs=False,
 ):
     """
     STRIVE 主推理函数：多窗口采样、多票 VLM 回答、置信度判断和自适应重试。
@@ -324,10 +308,11 @@ def confident_answer(
     current_n = n_frames                                  # 当前轮每票抽帧数量，可在重试时增加。
     final_frames = []                                     # 用于返回和 dashboard 展示的帧。
 
+    vote_history = [] if vote_history is None else vote_history
+    prompt = build_prompt(qa_category, question, num_options)
+    logprob_request = option_logprobs_request(client, num_options) if collect_logprobs else {}
+
     while retry_count <= max_retries:
-        votes = []        # K 次投票解析出的选项，如 ["A", "A", "B"]。
-        self_scores = []  # K 次投票解析出的模型自评置信度，范围 [0, 1]。
-        raw_outputs = []  # K 次投票的原始文本输出，便于调试。
 
         # 根据当前窗口生成 K 个轻微扰动的采样窗口。
         variants = get_sampling_variants(current_start, current_end, qa_category)
@@ -373,55 +358,40 @@ def confident_answer(
 
         # ── 串行投票：K=3 次依次发起 API 请求 ──────────────────
         # 注意：每次仍使用完整帧集和原始分辨率，只降低并发峰值。
-        def _single_vote(vote_id, frames):
-            """单次 VLM 投票：构造 Prompt + 帧输入，返回选项、自评分和原始输出。"""
-            if not frames:
-                _console_log(qa_idx, f"[STRIVE] Vote {vote_id}: no frames; skip VLM call.")
-                return None, None, ""
-
-            prompt_with_conf = build_prompt(qa_category, question) + (
-                "\n\nAdditionally, after your answer, rate your confidence:\n"
-                "Confidence: [1-5]"
-            )
-            content = [{"type": "text", "text": prompt_with_conf}]
-            for buf in frames:
-                content.append({"type": "image_url",
-                                "image_url": {"url": f"data:image/jpeg;base64,{buf}"}})
-            try:
-                _console_log(
-                    qa_idx,
-                    f"[STRIVE] Vote {vote_id}: sending {len(frames)} frames to VLM and waiting for response...",
-                )
-                result = vlm_chat_completion(
-                    client,
-                    model,
-                    messages=[{"role": "user", "content": content}],
-                    timeout=120,
-                )
-                raw = result.choices[0].message.content
-                option = extract_option(raw)
-                self_score = extract_self_score(raw)
-                _console_log(
-                    qa_idx,
-                    f"[STRIVE] Vote {vote_id}: model answered option={option}, self_score={self_score}",
-                )
-                return option, self_score, raw
-            except Exception as e:
-                err_str = str(e)
-                if 'Arrearage' in err_str or 'overdue' in err_str.lower():
-                    raise RuntimeError(f"[FATAL] API 欠费: {err_str}")
-                _console_log(qa_idx, f"[STRIVE] Vote {vote_id}: API error during voting: {e}")
-                return None, None, ""
-
-        # 逐次发起 K 次投票。每次请求仍使用完整的 n_frames 和原始图像分辨率，
-        # 但不会把多个 16 帧请求同时压入单张 GPU，避免投票阶段显存峰值过高。
+        votes, self_scores = [], []
         _console_log(qa_idx, f"[STRIVE] Launching {K} serial VLM votes.")
-        votes, self_scores, raw_outputs = [], [], []
         for vote_id, frames in enumerate(pre_sampled_frames, start=1):
-            option, self_score, raw = _single_vote(vote_id, frames)
-            votes.append(option)
-            self_scores.append(self_score)
-            raw_outputs.append(raw)
+            record = {"round": retry_count + 1, "vote": vote_id, "images": 0,
+                      "seconds": 0.0, "answer": None, "self_score": None,
+                      "raw": None, "logprob_option": None}
+            vote_history.append(record)
+            if frames:
+                content = [{"type": "text", "text": prompt}]
+                content.extend({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{buf}"}}
+                               for buf in frames)
+                record["images"] = len(frames)
+                _console_log(qa_idx, f"[STRIVE] Vote {vote_id}: sending {len(frames)} frames to VLM and waiting for response...")
+                started = time.perf_counter()
+                try:
+                    result = vlm_chat_completion(
+                        client, model, messages=[{"role": "user", "content": content}],
+                        timeout=120, stage="vote", **logprob_request,
+                    )
+                except Exception as error:
+                    record["error"] = str(error)
+                    if 'Arrearage' in str(error) or 'overdue' in str(error).lower():
+                        raise RuntimeError(f"[FATAL] API 欠费: {error}") from error
+                    _console_log(qa_idx, f"[STRIVE] Vote {vote_id}: API error during voting: {error}")
+                else:
+                    raw = result.choices[0].message.content or ""
+                    record.update(raw=raw, answer=extract_option(raw, num_options),
+                                  self_score=extract_self_score(raw),
+                                  logprob_option=read_option_logprobs(result))
+                    _console_log(qa_idx, f"[STRIVE] Vote {vote_id}: model answered option={record['answer']}, self_score={record['self_score']}")
+                finally:
+                    record["seconds"] = round(time.perf_counter() - started, 3)
+            votes.append(record["answer"])
+            self_scores.append(record["self_score"])
 
         # ── 投票结束后，立即计算 STRIVE ──
         strive, breakdown = compute_strive(
@@ -429,6 +399,7 @@ def confident_answer(
             num_options=num_options
         )
         # 将采样窗口和帧签名写入 breakdown，方便事后判断 STRIVE 是否真的使用了不同证据。
+        breakdown["selected_round"] = retry_count + 1
         breakdown["sampling_windows"] = [
             {
                 "start_ratio": s,

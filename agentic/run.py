@@ -28,7 +28,8 @@ from confidence import (confident_answer, detect_num_options, compute_strive,
                         CATEGORY_DIFFICULTY)
 from agentic_retrieval import AgenticRetrievalContext, sample_frames_agentic_retrieval
 from video_locks import get_video_read_lock
-from vlm_api import create_vlm_client, vlm_chat_completion
+from vlm_api import (create_vlm_client, option_logprobs_request, read_option_logprobs,
+                     request_trace, vlm_chat_completion)
 import requests
 
 DASHBOARD_UPDATE_URL = os.environ.get("DASHBOARD_UPDATE_URL", "http://127.0.0.1:5000/update")
@@ -277,6 +278,7 @@ def stage1_locate(client, model, question, overview_frames):
         messages=[{"role": "user", "content": content}],
         timeout=60,
         max_tokens=100,
+        stage='locate',
     )
     raw = result.choices[0].message.content.strip()
     try:
@@ -331,6 +333,7 @@ def stage1_locate_corrective(client, model, question, overview_frames,
         messages=[{"role": "user", "content": content}],
         timeout=60,
         max_tokens=120,
+        stage='locate_corrective',
     )
     raw = result.choices[0].message.content.strip()
     try:
@@ -357,20 +360,22 @@ def answer_once_global_uniform(client, model, video_path, total_frames,
 
 # 已经有最终帧之后，用这个函数真正向 VLM 提问。
 # content 里第一项是文字 prompt，后面每一项是 base64 图片帧。
-def answer_once_with_frames(client, model, qa_category, question, frames):
+def answer_once_with_frames(client, model, qa_category, question, frames, num_options=None, collect_logprobs=False):
     """
     将已经抽好的帧和类别 Prompt 一起发送给 VLM，提取单次答案。
 
     qa_category: 问题类别，用于 build_prompt 选择类别专属提示词。
     frames: base64 JPEG 列表；本函数不再访问视频文件。
-    返回: (选项字母, 原帧列表, 原始模型输出文本)。
+    返回: (选项字母, 原帧列表, 原始模型输出文本, 选项 logprob)。
     """
     if not frames:
         print("[VLM] No frames available; skip model call.", flush=True)
-        return None, frames, ""
+        return None, frames, "", None
 
     print(f"[VLM] Preparing {len(frames)} frames for category '{qa_category}'.", flush=True)
-    content = [{"type": "text", "text": build_prompt(qa_category, question)}]
+    if num_options is None:
+        num_options = detect_num_options(question)
+    content = [{"type": "text", "text": build_prompt(qa_category, question, num_options)}]
     for buf in frames:
         content.append({
             "type": "image_url",
@@ -384,11 +389,13 @@ def answer_once_with_frames(client, model, qa_category, question, frames):
             model,
             messages=[{"role": "user", "content": content}],
             timeout=120,
+            stage="answer",
+            **(option_logprobs_request(client, num_options) if collect_logprobs else {}),
         )
         raw = result.choices[0].message.content
-        option = extract_option(raw)
+        option = extract_option(raw, num_options)
         print(f"[VLM] Model response received. Extracted option: {option}", flush=True)
-        return option, frames, raw
+        return option, frames, raw, read_option_logprobs(result)
     except Exception as e:
         err_str = str(e)
         if 'Arrearage' in err_str or 'overdue' in err_str.lower():
@@ -402,7 +409,7 @@ def process_one(qa_idx, res, res_path, folder_path, model, client,
                 AGENTIC_GLOBAL_MODE,
                 RUN_ID,
                 _lock, _fatal_event,
-                _total_processed_ref, _correct_count_ref):
+                _total_processed_ref, _correct_count_ref, collect_logprobs=False):
     """
     处理单条 QA 样本，是 run.py 的核心调度函数。
 
@@ -419,6 +426,34 @@ def process_one(qa_idx, res, res_path, folder_path, model, client,
     if _fatal_event.is_set():
         return
 
+    started = time.perf_counter()
+    requests_sent, vote_history = [], []
+    retry_count = 0
+
+    def save_trace():
+        # User-visible frame cost includes planner, rerank and localization, in addition to answers.
+        res.at[qa_idx, 'ImagesSent'] = sum(request["images"] for request in requests_sent)
+        res.at[qa_idx, 'AnswerImagesSent'] = sum(request["images"] for request in requests_sent if request["stage"] in {"vote", "answer"})
+        res.at[qa_idx, 'ElapsedSeconds'] = round(time.perf_counter() - started, 3)
+        res.at[qa_idx, 'RetryCount'] = max(retry_count, max((vote["round"] - 1 for vote in vote_history), default=0))
+        res.at[qa_idx, 'VLMRequests'] = json.dumps(requests_sent, ensure_ascii=False)
+        res.at[qa_idx, 'RawOutput'] = json.dumps([
+            {"round": vote["round"], "vote": vote["vote"], "raw": vote["raw"]}
+            for vote in vote_history
+        ], ensure_ascii=False)
+        res.at[qa_idx, 'VoteHistory'] = json.dumps([
+            {key: value for key, value in vote.items() if key not in {"raw", "logprob_option"}}
+            for vote in vote_history
+        ], ensure_ascii=False)
+        if collect_logprobs:
+            option_logprobs[:] = [
+                {"round": vote["round"], "vote": vote["vote"], "answer": vote["answer"],
+                 "values": vote["logprob_option"]}
+                for vote in vote_history
+            ]
+            res.at[qa_idx, 'logprob_option'] = json.dumps(option_logprobs)
+
+    option_logprobs = []
     select_vid_name = res['video_id'].loc[qa_idx]
     qa_category     = res['question_category'].loc[qa_idx]
     qa              = res['question'].loc[qa_idx]
@@ -467,6 +502,7 @@ def process_one(qa_idx, res, res_path, folder_path, model, client,
             log_progress(qa_idx, f"Error: Cannot open {select_vid_name}")
             with _lock:
                 res.at[qa_idx, 'Output'] = 'Option: [None]'
+                save_trace()
                 res.to_csv(res_path)
             emit_to_dashboard({
                 **dashboard_payload,
@@ -474,11 +510,13 @@ def process_one(qa_idx, res, res_path, folder_path, model, client,
                 "stage": "处理失败，已记录为待续跑",
                 "error": f"Cannot open {select_vid_name}",
             })
+            video.release()
             return
         total_frames = int(video.get(cv2.CAP_PROP_FRAME_COUNT))
         video.release()
         video = None
 
+    trace_token = request_trace.set(requests_sent)
     try:
         def safe_sample_func(_video, _total_frames, s, e, n):
             # confident_answer 要求 sample_func 接收 video/total_frames 参数。
@@ -531,13 +569,18 @@ def process_one(qa_idx, res, res_path, folder_path, model, client,
                 frames=final_frames,
                 retrieval=retrieval_meta,
             )
-            final_answer, final_frames, _raw_output = answer_once_with_frames(
+            final_answer, final_frames, raw_output, logprobs = answer_once_with_frames(
                 client=client,
                 model=model,
                 qa_category=qa_category,
                 question=qa,
                 frames=final_frames,
+                num_options=num_opts,
+                collect_logprobs=collect_logprobs,
             )
+            request = requests_sent[-1] if final_frames else {"images": 0, "seconds": 0.0}
+            vote_history.append({"round": 1, "vote": 1, "images": request["images"], "seconds": request["seconds"],
+                                 "answer": final_answer, "raw": raw_output, "logprob_option": logprobs})
             strive_score = None
             breakdown = {
                 "strategy": initial_strategy,
@@ -607,10 +650,14 @@ def process_one(qa_idx, res, res_path, folder_path, model, client,
                     emit_to_dashboard_func=emit_to_dashboard,
                     dashboard_payload=dashboard_payload,
                     qa_idx=qa_idx,
+                    vote_history=vote_history,
+                    collect_logprobs=collect_logprobs,
                 )
             retrieval_meta = {
                 "strategy": initial_strategy,
                 "variants": retrieval_metas,
+                # STRIVE displays the first vote of the round that supplied final_frames.
+                "display_variant": (breakdown["selected_round"] - 1) * 3,
             }
             breakdown["retrieval"] = retrieval_meta
 
@@ -640,6 +687,7 @@ def process_one(qa_idx, res, res_path, folder_path, model, client,
                 )
 
         with _lock:
+            save_trace()
             res.at[qa_idx, 'Output'] = res_str
             res.at[qa_idx, 'STRIVE'] = strive_score
             res.at[qa_idx, 'RetrievalStrategy'] = initial_strategy
@@ -678,6 +726,7 @@ def process_one(qa_idx, res, res_path, folder_path, model, client,
             "accuracy": _correct_count_ref[0] / _total_processed_ref[0] if _total_processed_ref[0] > 0 else 0,
             "frames": final_frames,
             "strive": breakdown,
+            "logprob_option": option_logprobs,
             "retry_count": retry_count,
             "retrieval_strategy": initial_strategy,
             "run_state": "running",
@@ -690,6 +739,7 @@ def process_one(qa_idx, res, res_path, folder_path, model, client,
         print(f"\n[FATAL #{qa_idx}] {e}")
         _fatal_event.set()
         with _lock:
+            save_trace()
             res.to_csv(res_path)
         emit_to_dashboard({
             **dashboard_payload,
@@ -702,6 +752,7 @@ def process_one(qa_idx, res, res_path, folder_path, model, client,
         print(f"[#{qa_idx}] Error: {e}")
         with _lock:
             res.at[qa_idx, 'Output'] = 'Option: [None]'
+            save_trace()
             res.to_csv(res_path)
         emit_to_dashboard({
             **dashboard_payload,
@@ -712,6 +763,7 @@ def process_one(qa_idx, res, res_path, folder_path, model, client,
         time.sleep(2)
 
     finally:
+        request_trace.reset(trace_token)
         if video is not None:
             video.release()
 
@@ -784,6 +836,15 @@ if __name__ == '__main__':
         res['RetrievalStrategy'] = None
     if 'RetrievalMeta' not in res.columns:
         res['RetrievalMeta'] = None
+    if 'LogprobEnabled' not in res:
+        res['LogprobEnabled'] = not os.path.exists(res_path)
+    collect_logprobs = bool(res['LogprobEnabled'].iloc[0])
+    for name in ('RawOutput', 'VoteHistory', 'VLMRequests', 'logprob_option'):
+        if name not in res:
+            res[name] = None
+    for name in ('ImagesSent', 'AnswerImagesSent', 'RetryCount', 'ElapsedSeconds'):
+        if name not in res:
+            res[name] = np.nan
     if 'RunID' not in res.columns:
         res['RunID'] = RUN_ID
     else:
@@ -840,7 +901,7 @@ if __name__ == '__main__':
                     AGENTIC_GLOBAL_MODE,
                     RUN_ID,
                     _lock, _fatal_event,
-                    _total_processed_ref, _correct_count_ref
+                    _total_processed_ref, _correct_count_ref, collect_logprobs
                 ): qa_idx
                 for qa_idx in valid_indices
             }

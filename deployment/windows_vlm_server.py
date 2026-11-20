@@ -7,7 +7,9 @@ import base64
 import binascii
 import io
 import logging
+import math
 import os
+import re
 import secrets
 import threading
 import time
@@ -41,6 +43,53 @@ _revision = None
 logger = logging.getLogger(__name__)
 
 
+# The final answer is on its own line; do not score arbitrary letters in prose.
+_OPTION_LINE = re.compile(r"(?im)^[ \t]*Option[ \t]*:[ \t]*(?:\[([A-G])[ \t]*\]|([A-G]))[ \t\r]*$")
+_BARE_OPTION_LINE = re.compile(r"(?m)^[ \t]*(?:\[([A-G])[ \t]*\]|([A-G]))[ \t\r]*$")
+
+
+def _score_options(tokenizer, generated_ids, logits, answer, option_count):
+    """Score letter tokens against the full vocabulary at the emitted answer position."""
+    match = _OPTION_LINE.search(answer) or _BARE_OPTION_LINE.search(answer)
+    if not match:
+        return None
+    group = 1 if match[1] else 2
+    offset = match.start(group)
+    emitted = match[group]
+    previous = ""
+    ids = generated_ids.tolist()
+    for step, token_id in enumerate(ids):
+        prefix = tokenizer.decode(ids[:step + 1], skip_special_tokens=True,
+                                  clean_up_tokenization_spaces=False).lstrip()
+        if len(prefix) <= offset:
+            previous = prefix
+            continue
+        if not prefix.startswith(previous) or prefix[offset] != emitted:
+            return None
+        # Preserve punctuation and whitespace if the tokenizer merged them with the letter.
+        token_text = tokenizer.decode([token_id], clean_up_tokenization_spaces=False)
+        position = offset - len(previous)
+        if token_text != prefix[len(previous):]:
+            # Leading whitespace was removed by lstrip from the decoded answer.
+            position += len(token_text) - len(token_text.lstrip()) if not previous else 0
+        if not 0 <= position < len(token_text) or token_text[position] != emitted:
+            return None
+        values = {}
+        scores = torch.log_softmax(logits[step][0].float(), dim=-1)
+        for letter in "ABCDEFG"[:option_count]:
+            variant = letter.lower() if emitted.islower() else letter
+            alternative = token_text[:position] + variant + token_text[position + 1:]
+            if variant == emitted:
+                value = scores[token_id].item()
+            else:
+                candidates = tokenizer.encode(alternative, add_special_tokens=False)
+                # No comparable one-token alternative: leave the value unavailable.
+                value = scores[candidates[0]].item() if len(candidates) == 1 else None
+            values[letter] = value if value is not None and math.isfinite(value) else None
+        return values
+    return None
+
+
 class ChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     model: str | None = None
@@ -50,6 +99,8 @@ class ChatRequest(BaseModel):
     temperature: float | None = None
     top_p: float | None = None
     stream: bool | None = False
+    logprobs: bool = False
+    option_count: int | None = None
 
 
 def _decode_data_url(value: str) -> Image.Image:
@@ -155,7 +206,8 @@ def _generate(
     max_new_tokens: int,
     temperature: float | None,
     top_p: float | None,
-) -> tuple[str, int, int, str]:
+    option_count: int | None = None,
+) -> tuple[str, int, int, str] | tuple[str, int, int, str, dict | None]:
     from qwen_vl_utils import process_vision_info
 
     qwen_messages = _to_qwen_messages(messages)
@@ -181,15 +233,23 @@ def _generate(
     if do_sample:
         generation_kwargs["temperature"] = temperature
         generation_kwargs["top_p"] = top_p if top_p is not None else 1.0
+    if option_count is not None:
+        # Raw logits precede temperature/top-p processing and never affect generation.
+        generation_kwargs.update(return_dict_in_generate=True, output_logits=True)
     with torch.inference_mode():
-        generated_ids = _model.generate(**inputs, **generation_kwargs)
+        generated = _model.generate(**inputs, **generation_kwargs)
+        generated_ids = generated.sequences if option_count is not None else generated
     generated_ids_trimmed = [output_ids[input_length:] for output_ids in generated_ids]
     answer = _processor.batch_decode(
         generated_ids_trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False
     )[0].strip()
     completion_tokens = int(generated_ids_trimmed[0].shape[0])
     finish_reason = "length" if completion_tokens >= max_new_tokens else "stop"
-    return answer, int(input_length), completion_tokens, finish_reason
+    completion = (answer, int(input_length), completion_tokens, finish_reason)
+    if option_count is None:
+        return completion
+    scores = _score_options(_processor.tokenizer, generated_ids_trimmed[0], generated.logits, answer, option_count)
+    return (*completion, scores)
 
 
 @app.get("/health")
@@ -251,16 +311,22 @@ def chat_completions(
         raise HTTPException(status_code=400, detail="top_p requires temperature > 0")
     if request.max_tokens is not None and request.max_completion_tokens is not None:
         raise HTTPException(status_code=400, detail="Supply only one token limit parameter")
+    if request.logprobs != (request.option_count is not None) or (
+        request.option_count is not None and not 2 <= request.option_count <= 7
+    ):
+        raise HTTPException(status_code=400, detail="Logprobs require option_count between 2 and 7")
     if not _request_slots.acquire(timeout=REQUEST_TIMEOUT_SECONDS):
         raise HTTPException(status_code=429, detail="Server is busy; retry later")
     started = time.perf_counter()
     try:
-        answer, prompt_tokens, completion_tokens, finish_reason = _generate(
+        generated = _generate(
             request.messages,
             max_new_tokens=max_new_tokens,
             temperature=request.temperature,
             top_p=request.top_p,
+            option_count=request.option_count,
         )
+        answer, prompt_tokens, completion_tokens, finish_reason = generated[:4]
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except torch.cuda.OutOfMemoryError as exc:
@@ -286,6 +352,7 @@ def chat_completions(
             "total_tokens": prompt_tokens + completion_tokens,
         },
         "x_inference_seconds": round(time.perf_counter() - started, 3),
+        **({"logprob_option": generated[4]} if request.logprobs else {}),
     }
 
 

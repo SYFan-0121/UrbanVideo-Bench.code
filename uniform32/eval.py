@@ -2,10 +2,12 @@
 
 import argparse
 import os
-import re
 from pathlib import Path
 
 import pandas as pd
+
+from answers import extract_option as extract_option_letter
+from prompts import detect_num_options
 
 
 QUESTION_CATEGORIES = [
@@ -28,23 +30,6 @@ QUESTION_CATEGORIES = [
 ]
 
 
-def extract_option_letter(text):
-    """Extract A-G from model output such as 'Option: [G]'."""
-    if not isinstance(text, str):
-        return None
-
-    patterns = [
-        r"Option\s*:\s*\[?\s*([A-Ga-g])\s*\]?",
-        r"\[\s*([A-Ga-g])\s*\]",
-        r"\b([A-Ga-g])\b",
-    ]
-    for pattern in patterns:
-        match = re.search(pattern, text)
-        if match:
-            return match.group(1).upper()
-    return None
-
-
 def find_latest_result_file(result_dir):
     candidates = sorted(
         Path(result_dir).glob("*_output.csv"),
@@ -64,7 +49,13 @@ def build_evaluation_tables(df):
 
     results = df.copy()
     results["GroundTruth"] = results["answer"].astype(str).str.strip().str.upper()
-    results["Extracted_Option"] = results["Output"].apply(extract_option_letter)
+    if "question" in results:
+        results["Extracted_Option"] = [
+            extract_option_letter(output, detect_num_options(question))
+            for output, question in zip(results["Output"], results["question"])
+        ]
+    else:
+        results["Extracted_Option"] = results["Output"].apply(extract_option_letter)
     results["Is_Evaluated"] = results["Extracted_Option"].notna()
     results["Is_Correct"] = results["Extracted_Option"].eq(results["GroundTruth"])
 
@@ -110,11 +101,18 @@ def build_evaluation_tables(df):
             "question",
             "answer",
             "Output",
+            "RawOutput",
             "Extracted_Option",
             "Is_Correct",
             "RetrievalStrategy",
             "RunID",
             "STRIVE",
+            "RetryCount",
+            "ImagesSent",
+            "AnswerImagesSent",
+            "ElapsedSeconds",
+            "VoteHistory",
+            "logprob_option",
         ]
         if col in results.columns
     ]

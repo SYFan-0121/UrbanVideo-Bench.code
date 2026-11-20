@@ -28,11 +28,15 @@ class AgenticModeTests(unittest.TestCase):
         video.isOpened.return_value = True
         video.get.return_value = 120
 
+        def answer_once(**kwargs):
+            run.request_trace.get().append({"stage": "answer", "images": 16, "seconds": 1.0})
+            return final_answer, frames, f"Option: [{final_answer}]", {"A": -0.4, "B": -1.4, "C": -3.0}
+
         def vote_once(**kwargs):
             # Exercise the real callback, including its window and variant forwarding.
             for start, end in [(0.0, 1.0), (0.05, 0.95), (0.0, 0.9)]:
                 selected = kwargs["sample_func"](None, 120, start, end, kwargs["n_frames"])
-            return final_answer, 0.8, {"V": 1.0}, 0, selected
+            return final_answer, 0.8, {"V": 1.0, "selected_round": 1}, 0, selected
 
         with (
             tempfile.TemporaryDirectory() as directory,
@@ -43,13 +47,13 @@ class AgenticModeTests(unittest.TestCase):
             patch.object(run, "AgenticRetrievalContext") as context,
             patch.object(run, "sample_frames_agentic_retrieval",
                          return_value=(frames, {"selected_indices": list(range(16))})) as retrieve,
-            patch.object(run, "answer_once_with_frames", return_value=(final_answer, frames, f"Option: [{final_answer}]")) as answer,
+            patch.object(run, "answer_once_with_frames", side_effect=answer_once) as answer,
             patch.object(run, "confident_answer", side_effect=vote_once) as vote,
         ):
             run.process_one(
                 0, results, str(Path(directory) / "results.csv"), directory,
                 "test-model", Mock(), mode, "test-run", threading.Lock(),
-                threading.Event(), processed, correct,
+                threading.Event(), processed, correct, collect_logprobs=True,
             )
 
             self.assertEqual(results.at[0, "Output"], f"Option: [{final_answer}]")
@@ -69,6 +73,9 @@ class AgenticModeTests(unittest.TestCase):
                 context.assert_not_called()
                 vote.assert_not_called()
                 answer.assert_called_once()
+                self.assertEqual(saved.at[0, "ImagesSent"], 16)
+                self.assertEqual(json.loads(saved.at[0, "RawOutput"])[0]["raw"], f"Option: [{final_answer}]")
+                self.assertEqual(json.loads(saved.at[0, "logprob_option"])[0]["values"]["C"], -3.0)
                 retrieve.assert_called_once()
                 self.assertEqual(retrieve.call_args.kwargs["qa_category"], category)
                 self.assertEqual(retrieve.call_args.kwargs["n_frames"], 16)

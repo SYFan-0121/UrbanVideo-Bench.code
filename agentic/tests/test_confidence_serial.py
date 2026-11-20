@@ -11,16 +11,17 @@ class SerialStriveTests(unittest.TestCase):
     def test_votes_are_sent_one_at_a_time(self):
         active = 0
         max_active = 0
-        calls = []
+        calls, vote_history = [], []
 
         def sample_func(_video, _total_frames, start, end, n):
             return [f"frame-{start}-{end}-{i}" for i in range(n)]
 
-        def fake_completion(_client, _model, messages, timeout):
+        def fake_completion(_client, _model, messages, timeout, **kwargs):
             nonlocal active, max_active
             active += 1
             max_active = max(max_active, active)
             calls.append(messages[0]["content"][1]["image_url"]["url"])
+            self.assertEqual(messages[0]["content"][0]["text"].count("Confidence:"), 1)
             active -= 1
             return SimpleNamespace(
                 choices=[SimpleNamespace(message=SimpleNamespace(content="Option: [A]\nConfidence: [5]"))]
@@ -43,12 +44,15 @@ class SerialStriveTests(unittest.TestCase):
                 low_threshold=-1.0,
                 max_retries=0,
                 sample_func=sample_func,
+                vote_history=vote_history,
             )
 
         self.assertEqual(answer, "A")
         self.assertEqual(retries, 0)
         self.assertEqual(len(calls), 3)
         self.assertEqual(max_active, 1)
+        self.assertEqual([(v["round"], v["vote"], v["images"]) for v in vote_history], [(1, 1, 2), (1, 2, 2), (1, 3, 2)])
+        self.assertTrue(all(v["raw"].startswith("Option: [A]") for v in vote_history))
         self.assertEqual(len(frames), 2)
         self.assertEqual(breakdown["vote_dist"], {"A": 3})
 

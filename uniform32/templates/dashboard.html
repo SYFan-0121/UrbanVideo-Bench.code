@@ -489,6 +489,18 @@ function renderFramePreview(frames) {
   slideshowTimer = setInterval(draw, 350);
 }
 
+function renderOptionLogprobs(records) {
+  if (!records?.length) return '';
+  const cards = records.map(({round, vote, values}) => {
+    const scores = values
+      ? Object.entries(values).map(([letter, score]) =>
+        esc(letter) + ' ' + (Number.isFinite(score) ? score.toFixed(3) : '—')).join(' · ')
+      : '未获取';
+    return '<label>第 ' + esc(round) + ' 轮 · 第 ' + esc(vote) + ' 票</label><span>' + scores + '</span>';
+  }).join('');
+  return '<div class="kv" style="margin-top:14px"><label>选项 logprob</label><span>答案位置 · 自然对数</span>' + cards + '</div>';
+}
+
 function renderQA(d) {
   const body = document.getElementById('qa-body');
   setText('qa-badge', d.qa_idx == null ? '#-' : `#${d.qa_idx}`);
@@ -512,6 +524,7 @@ function renderQA(d) {
     <div class="question-text">${esc(parsed.stem)}</div>
     <div class="options">${optionsHtml || '<div class="empty">未解析到选项</div>'}</div>
     ${model ? `<div class="verdict ${isHit ? 'ok' : 'bad'}">模型选择 ${esc(model || '-')}，正确答案 ${esc(correct || '-')}，${isHit ? '本题回答正确' : '本题回答错误'}</div>` : '<p class="answer-status" role="status">等待模型回答</p>'}
+    ${renderOptionLogprobs(d.logprob_option)}
   `;
 }
 

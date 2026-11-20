@@ -9,9 +9,15 @@ whether the backend is MiMo or Qwen.
 
 import os
 import math
+from contextvars import ContextVar
+from time import perf_counter
 from copy import deepcopy
 from urllib.parse import urlparse
 from openai import OpenAI
+
+
+# One trace per question, isolated between question workers.
+request_trace = ContextVar("request_trace", default=None)
 
 
 MIMO_SYSTEM_PROMPT = (
@@ -71,7 +77,18 @@ def _with_mimo_system_message(messages):
     return [{"role": "system", "content": MIMO_SYSTEM_PROMPT}] + messages
 
 
-def vlm_chat_completion(client, model, messages, timeout=None, max_tokens=None, **kwargs):
+def option_logprobs_request(client, num_options):
+    """The local server accepts an option count; cloud providers keep their usual request format."""
+    if num_options and urlparse(str(getattr(client, "base_url", ""))).hostname in {"127.0.0.1", "localhost", "::1"}:
+        return {"extra_body": {"logprobs": True, "option_count": num_options}}
+    return {}
+
+
+def read_option_logprobs(response):
+    return (getattr(response, "model_extra", None) or {}).get("logprob_option")
+
+
+def vlm_chat_completion(client, model, messages, timeout=None, max_tokens=None, *, stage=None, **kwargs):
     """
     Call chat.completions with provider-specific compatibility handling.
 
@@ -105,8 +122,21 @@ def vlm_chat_completion(client, model, messages, timeout=None, max_tokens=None, 
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
 
-    return client.chat.completions.create(
-        model=model,
-        messages=request_messages,
-        **payload,
+    trace = request_trace.get()
+    if trace is None:
+        return client.chat.completions.create(model=model, messages=request_messages, **payload)
+    image_count = sum(
+        part.get("type") == "image_url"
+        for message in request_messages if isinstance(message.get("content"), list)
+        for part in message["content"]
     )
+    record = {"stage": stage, "images": image_count}
+    trace.append(record)
+    started = perf_counter()
+    try:
+        return client.chat.completions.create(model=model, messages=request_messages, **payload)
+    except Exception as error:
+        record["error"] = str(error)
+        raise
+    finally:
+        record["seconds"] = round(perf_counter() - started, 3)
