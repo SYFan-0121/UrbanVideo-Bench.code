@@ -137,6 +137,13 @@ def run_benchmark(results, result_path, video_dir, client, model, run_id, n_fram
     processed = int(done.sum())
     correct = int(results.loc[done, "Output"].map(extract_option).eq(results.loc[done, "answer"]).sum())
     pending = results.index[~done].tolist()
+
+    def run_status(state):
+        # 完成数来自 CSV 的有效答案；失败题不算完成，也不留在活动队列。
+        return {"run_state": state, "total_questions": len(results),
+                "processed_questions": processed, "pending_questions": len(results) - processed}
+
+    emit_progress({"run_id": run_id, **run_status("running")})
     print(f"Uniform baseline: up to {n_frames} frames; all frames for short videos; no watermark; one answer call; pending={len(pending)}", flush=True)
     for index in pending:
         row = results.loc[index]
@@ -147,6 +154,7 @@ def run_benchmark(results, result_path, video_dir, client, model, run_id, n_fram
             "question": row["question"], "correct_answer": row["answer"],
             "retrieval_strategy": strategy, "total_processed": processed, "correct_count": correct,
             "accuracy": correct / processed if processed else 0,
+            **run_status("running"),
         }
         print(f"[QA #{index}] {row['question_category']} | {row['video_id']} | {strategy}", flush=True)
         started = time.perf_counter()
@@ -180,10 +188,13 @@ def run_benchmark(results, result_path, video_dir, client, model, run_id, n_fram
             emit_progress({**payload, "model_answer": option, "frames": frames, "retrieval": retrieval,
                            "logprob_option": scores, "status": "completed" if option else "failed",
                            "total_processed": processed, "correct_count": correct,
-                           "accuracy": correct / processed if processed else 0, "retry_count": 0})
+                           "accuracy": correct / processed if processed else 0, "retry_count": 0,
+                           **run_status("running")})
         results.at[index, "ImagesSent"] = images_sent
         results.at[index, "ElapsedSeconds"] = round(time.perf_counter() - started, 3)
         save_results(results, result_path)
+    state = "completed" if processed == len(results) else "stopped"
+    emit_progress({"run_id": run_id, **run_status(state)})
     return results
 
 

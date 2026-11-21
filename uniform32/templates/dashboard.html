@@ -99,6 +99,7 @@ button:disabled { background:var(--line2); border-color:var(--line2); cursor:not
     <div class="stat"><label>正确数</label><b id="top-correct">0</b></div>
     <div class="stat"><label>正确率</label><b id="top-acc">0.0%</b></div>
     <div class="stat"><label>当前算法</label><b id="top-strategy" style="font-size:12px">-</b></div>
+    <div class="stat"><label>实验进度</label><b id="run-status" style="font-size:12px">等待启动</b></div>
     <div class="status"><span class="dot" id="dot"></span><span id="status">等待连接</span></div>
   </header>
 
@@ -165,6 +166,7 @@ let availableRuns = [];
 let selectedMode = 'live';
 let selectedId = null;
 let activeQueue = [];
+let runStatus = {};
 let historyPage = 1;
 let historyTotalPages = 1;
 let historyItems = [];
@@ -192,6 +194,11 @@ socket.on('active_queue_update', data => {
   if (data.run_id && data.run_id !== currentRunId) return;
   activeQueue = data.active || [];
   renderActiveQueue();
+});
+socket.on('run_status_update', data => {
+  if (data.run_id && data.run_id !== currentRunId) return;
+  runStatus = data || {};
+  renderRunStatus();
 });
 socket.on('completed_update', item => {
   if (item.run_id && item.run_id !== currentRunId) return;
@@ -268,6 +275,8 @@ function loadRunState(runId) {
     liveData = data.latest_state || {};
     latestCompleted = data.latest_completed || {};
     activeQueue = data.active_queue || [];
+    runStatus = data.run_status || {};
+    renderRunStatus();
     renderActiveQueue();
     renderLatestCompleted();
     if (Object.keys(liveData).length) renderAll(liveData, 'live');
@@ -281,7 +290,8 @@ function updateRunSelector(runs, preferredRunId) {
   const select = document.getElementById('run-select');
   const selectedRunId = chooseRunId(runs, preferredRunId || select.value || currentRunId);
   select.innerHTML = runs.map(run => {
-    const label = `${run.run_id} (${run.history_total || 0}/${run.active_count || 0})`;
+    const total = run.total_questions || '?';
+    const label = `${run.run_id} (${run.history_total || 0}/${total})`;
     return `<option value="${escapeAttr(run.run_id)}">${esc(label)}</option>`;
   }).join('');
   if (runs.some(run => run.run_id === selectedRunId)) select.value = selectedRunId;
@@ -317,7 +327,7 @@ function renderActiveQueue() {
   setText('active-count', `${activeQueue.length} 个`);
   const list = document.getElementById('active-list');
   if (!activeQueue.length) {
-    list.innerHTML = '<div class="empty">暂无正在运行的题目</div>';
+    list.innerHTML = '<div class="empty">暂无正在运行的题目；这不表示全部题目已经完成</div>';
     return;
   }
   list.innerHTML = activeQueue.map(item => `
@@ -339,6 +349,24 @@ function renderActiveQueue() {
       });
     });
   });
+}
+
+function renderRunStatus() {
+  const state = runStatus.run_state;
+  const total = Number(runStatus.total_questions);
+  const processed = Number(runStatus.processed_questions);
+  const pending = Number(runStatus.pending_questions);
+  if (!state) {
+    setText('run-status', '等待启动');
+    return;
+  }
+  const progress = Number.isFinite(total) && total > 0 && Number.isFinite(processed)
+    ? `${processed}/${total}` : '-';
+  const countersConfirmCompletion = total > 0 && pending === 0 && processed >= total;
+  const displayState = state === 'completed' && !countersConfirmCompletion
+    ? (activeQueue.length > 0 || pending === 0 ? 'running' : 'stopped') : state;
+  const stateText = {running: '运行中', completed: '全部完成', stopped: '已停止，待续跑', failed: '失败，待续跑'}[displayState] || displayState;
+  setText('run-status', `${stateText} ${progress}${displayState === 'running' && Number.isFinite(pending) ? `，待处理 ${pending}` : ''}`);
 }
 
 function renderLatestCompleted() {
@@ -530,7 +558,8 @@ function renderQA(d) {
 
 function renderFrames(d) {
   const frames = d.frames || [];
-  setText('frames-badge', `${frames.length} 帧`);
+  const actualCount = d.retrieval_summary?.actual_frame_count ?? d.retrieval_summary?.selected_indices?.length;
+  setText('frames-badge', `${frames.length || actualCount || 0} 帧`);
   const body = document.getElementById('frames-body');
   if (!frames.length) {
     body.innerHTML = '<div class="empty">历史记录不保存 base64 帧；可通过视频和检索元信息回看</div>';
@@ -553,6 +582,10 @@ function renderAgentic(d) {
   const semantic = summary?.semantic || {};
   const rerank = summary?.rerank || {};
   const selected = summary?.selected_indices || [];
+  const evidenceMix = summary?.actual_evidence_mix;
+  const actualCount = summary?.actual_frame_count ?? selected.length;
+  const evidenceText = evidenceMix ? formatEvidenceMix(evidenceMix)
+    : actualCount ? '共 ' + esc(actualCount) + ' 帧（旧记录未保存来源）' : '—';
   const windowText = summary?.start_ratio != null ? `[${Number(summary.start_ratio).toFixed(2)}, ${Number(summary.end_ratio).toFixed(2)}]` : '-';
   body.innerHTML = `
     <div class="timeline">
@@ -560,12 +593,12 @@ function renderAgentic(d) {
       ${step(2, '候选池构建', '构建 global、scene_change、anchors、tail 多路候选池，并复用 FrameCache。', 'done')}
       ${step(3, '语义召回', `embedding backend=${semantic.backend || '-'}, enabled=${semantic.enabled === true}`, semantic.enabled ? 'done' : 'active')}
       ${step(4, 'VLM 重排', `候选缩略图证据排序，enabled=${rerank.enabled === true}`, rerank.enabled ? 'done' : 'active')}
-      ${step(5, '最终帧预算', `窗口 ${windowText}，已选 ${selected.length} 帧，variant_count=${summary?.variant_count ?? '-'}`, selected.length ? 'done' : 'active')}
+      ${step(5, '最终帧预算', `窗口 ${windowText}，已选 ${actualCount} 帧，variant_count=${summary?.variant_count ?? '-'}`, selected.length ? 'done' : 'active')}
     </div>
     <div class="kv" style="margin-top:14px">
       <label>视觉目标</label><span>${listText(plan.visual_targets)}</span>
       <label>检索词</label><span>${listText(plan.query_terms)}</span>
-      <label>证据配比</label><span>${formatEvidenceMix(plan.evidence_mix || {})}</span>
+      <label>证据配比</label><span>${evidenceText}</span>
       <label>选中帧号</label><span>${selected.slice(0, 32).map(x => esc(x)).join(', ') || '-'}</span>
     </div>`;
 }
@@ -637,7 +670,9 @@ function formatEvidenceMix(mix) {
     global: '全局覆盖',
     scene_change: '场景变化',
     semantic: '语义召回',
-    rerank: 'VLM重排',
+    rerank: 'VLM 重排',
+    rerank_neighbor: '重排邻帧',
+    filler: '均匀补帧',
     anchors: '锚点帧',
     tail: '尾段帧',
     global_dense: '密集候选'
@@ -648,7 +683,7 @@ function formatEvidenceMix(mix) {
 }
 function inferStage(d) {
   if (!d || !Object.keys(d).length) return '等待数据';
-  if (d.model_answer) return `已完成 #${d.qa_idx ?? '-'}`;
+  if (d.model_answer) return `最新题目已完成 #${d.qa_idx ?? '-'}`;
   const strategy = d.retrieval_strategy || strategyFromData(d) || '';
   if (String(strategy).startsWith('agentic_retrieval')) {
     if (d.retrieval_summary || d.strive_summary?.retrieval) return 'Agentic 召回完成，等待模型回答';

@@ -123,6 +123,57 @@ class Uniform32Tests(unittest.TestCase):
                 self.assertEqual(len(content), count + 1)
                 self.assertIn("ONE letter from A to G", content[0]["text"])
 
+    def test_serial_processing_reports_failures_and_pending_run_status(self):
+        questions = pd.DataFrame({
+            "video_id": ["a.mp4", "b.mp4", "c.mp4"],
+            "question_category": ["Object Recall"] * 3,
+            "question": ["Where?\nChoices: A. Here\nB. There"] * 3,
+            "answer": ["A", "B", "A"],
+        })
+        events = []
+        active = set()
+        order = []
+
+        def emit(payload):
+            events.append(payload)
+            if "qa_idx" not in payload:
+                return
+            qa_idx = payload["qa_idx"]
+            if payload.get("status") in {"failed", "completed"}:
+                active.remove(qa_idx)
+            else:
+                active.add(qa_idx)
+            self.assertLessEqual(len(active), 1)
+
+        def sample(video_path, n_frames):
+            order.append("sample " + video_path.name)
+            return ["frame"] * n_frames, {"actual_frames": n_frames}
+
+        answers = iter([("A", "Option: [A]", None),
+                        (None, "Unfinished response", None), RuntimeError("API failure")])
+
+        def answer(*args):
+            order.append("answer")
+            result = next(answers)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "result.csv"
+            results = baseline.load_results(questions, path, False, "test-run", 16)
+            with (redirect_stdout(io.StringIO()),
+                  patch.object(baseline, "sample_uniform32", side_effect=sample),
+                  patch.object(baseline, "answer_once", side_effect=answer),
+                  patch.object(baseline, "emit_progress", side_effect=emit)):
+                baseline.run_benchmark(results, path, Path(directory), Mock(), "model", "test-run", 16)
+            self.assertEqual(order, ["sample a.mp4", "answer", "sample b.mp4", "answer", "sample c.mp4", "answer"])
+            self.assertEqual(active, set())
+            self.assertEqual(events[-1]["run_state"], "stopped")
+            self.assertEqual(events[-1]["processed_questions"], 1)
+            self.assertEqual(events[-1]["pending_questions"], 2)
+            self.assertEqual(events[-1]["total_questions"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

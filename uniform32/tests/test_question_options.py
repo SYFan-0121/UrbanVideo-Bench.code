@@ -32,6 +32,22 @@ class QuestionOptionTests(unittest.TestCase):
         self.assertIsNone(extract_option("Option: [D]", 3))
         self.assertEqual(extract_option("Option: [C]\nConfidence: [4]", 3), "C")
 
+    def test_explicit_answer_and_choice_formats(self):
+        for count in range(2, 8):
+            letter = chr(ord("A") + count - 1)
+            for label in ("Answer", "Choice", "Answer: Option", "Choice: Option"):
+                for value in (letter, f"[{letter}]"):
+                    response = f"Reasoning mentions option A.\n{label}: {value}\nConfidence: [5]"
+                    with self.subTest(response=response):
+                        self.assertEqual(extract_option(response, count), letter)
+                        self.assertEqual(extract_option_letter(response, count), letter)
+
+    def test_answer_labels_do_not_accept_prose_or_out_of_range_options(self):
+        for response in ("Answer: A building", "Choice: A or B", "The answer is A.",
+                         "Answer: Option: [None]", "Answer: [D]", "Choice: Option: G", "a"):
+            with self.subTest(response=response):
+                self.assertIsNone(extract_option(response, 3))
+
     def test_answer_prefix_and_indented_options(self):
         question = "**Question:** Where?\nchoose:\nAnswer: A. Here\n    B. There"
         self.assertEqual(detect_num_options(question), 2)

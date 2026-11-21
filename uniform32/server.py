@@ -44,6 +44,9 @@ latest_completed_by_run: dict[str, dict[str, Any]] = {}
 # active_states 只保存正在运行的题目。
 # key 是 (run_id, qa_idx)，这样不同实验和题号不会互相覆盖。
 active_states: dict[tuple[str, int], dict[str, Any]] = {}
+# run_status_by_run 保留实验级状态。活动队列为空只表示当前没有题目正在上报，
+# 不能据此推断整套题目已经完成；续跑进程异常退出时状态会保持为 running。
+run_status_by_run: dict[str, dict[str, Any]] = {}
 _state_lock = threading.RLock()
 _db_lock = threading.RLock()
 
@@ -131,6 +134,17 @@ def _safe_float(value, default=None):
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+def _normalize_run_status(run_state, total_questions, processed_questions, pending_questions):
+    """Trust ``completed`` only when its counters prove full completion."""
+    state = str(run_state or "").strip().lower()
+    total = _safe_int(total_questions, 0)
+    processed = _safe_int(processed_questions, 0)
+    pending = _safe_int(pending_questions, 0)
+    if state == "completed" and (total <= 0 or pending != 0 or processed < total):
+        state = "stopped" if pending > 0 or total > 0 else "running"
+    return state, total, processed, pending
 
 
 def _json_dumps(value: Any) -> str:
@@ -264,7 +278,11 @@ def _compact_retrieval(retrieval: Any) -> dict[str, Any] | None:
 
     variants = retrieval.get("variants")
     if isinstance(variants, list) and variants:
-        first = next((v for v in variants if isinstance(v, dict)), {})
+        display_variant = retrieval.get("display_variant", 0)
+        if isinstance(display_variant, int) and 0 <= display_variant < len(variants):
+            first = variants[display_variant]
+        else:
+            first = variants[0]
     else:
         first = retrieval
     if not isinstance(first, dict):
@@ -280,6 +298,8 @@ def _compact_retrieval(retrieval: Any) -> dict[str, Any] | None:
         "variant_count": len(variants) if isinstance(variants, list) else 1,
         "selected_indices": first.get("selected_indices", []),
         "selected_timestamps": first.get("selected_timestamps", []),
+        "actual_evidence_mix": first.get("actual_evidence_mix"),
+        "actual_frame_count": first.get("n_frames_returned"),
         "start_ratio": first.get("start_ratio"),
         "end_ratio": first.get("end_ratio"),
         "selected_within_window": first.get("selected_within_window"),
@@ -428,6 +448,9 @@ def row_to_item(row: sqlite3.Row, include_details: bool = False) -> dict[str, An
     if include_details:
         payload = _json_loads(row["raw_json"], {}) or {}
         item["logprob_option"] = payload.get("logprob_option")
+        retrieval = (item["strive"] or {}).get("retrieval") or payload.get("retrieval")
+        if retrieval:
+            item["retrieval_summary"] = _compact_retrieval(retrieval)
     return normalize_payload(item, include_frames=False)
 
 
@@ -620,11 +643,18 @@ def list_runs() -> list[dict[str, Any]]:
         run_ids.add(DEFAULT_RUN_ID)
     runs = []
     for rid in sorted(run_ids):
+        with _state_lock:
+            run_status = dict(run_status_by_run.get(rid) or {})
         runs.append({
             "run_id": rid,
             "db_path": db_file_for(rid),
             "history_total": db_count(rid),
             "active_count": len(active_queue(rid)),
+            "run_state": run_status.get("run_state"),
+            "total_questions": run_status.get("total_questions"),
+            "processed_questions": run_status.get("processed_questions"),
+            "pending_questions": run_status.get("pending_questions"),
+            "run_updated_at": run_status.get("updated_at"),
         })
     return runs
 
@@ -650,6 +680,7 @@ def get_state():
         "latest_completed": latest_completed_by_run.get(run_id) or db_latest_completed(run_id),
         "active_queue": active_queue(run_id),
         "history_total": db_count(run_id),
+        "run_status": dict(run_status_by_run.get(run_id) or {}),
         "runs": list_runs(),
     })
 
@@ -743,13 +774,36 @@ def update():
     run_id = safe_run_id(data.get("run_id"))
     data["updated_at"] = time.time()
     qa_idx = _safe_int(data.get("qa_idx"), -1)
-    completed = data.get("model_answer") is not None
+    status = str(data.get("status") or "").strip().lower()
+    completed = bool(re.fullmatch(r"[A-G]", str(data.get("model_answer") or "").strip().upper()))
+    failed = status == "failed" or ("model_answer" in data and not completed)
+    terminal = completed or failed
+
+    run_state = str(data.get("run_state") or "").strip().lower()
+    if run_state in {"running", "completed", "stopped", "failed"}:
+        run_state, total_questions, processed_questions, pending_questions = _normalize_run_status(
+            run_state,
+            data.get("total_questions"),
+            data.get("processed_questions"),
+            data.get("pending_questions"),
+        )
+        status_payload = {
+            "run_id": run_id,
+            "run_state": run_state,
+            "total_questions": total_questions,
+            "processed_questions": processed_questions,
+            "pending_questions": pending_questions,
+            "updated_at": data["updated_at"],
+        }
+        with _state_lock:
+            # 计数由评测进程根据 CSV 计算；0 是合法值，不能用旧值覆盖。
+            run_status_by_run[run_id] = status_payload
 
     with _state_lock:
         latest_states[run_id] = data
-        if qa_idx >= 0 and not completed:
+        if qa_idx >= 0 and not terminal:
             active_states[(run_id, qa_idx)] = data
-        elif qa_idx >= 0 and completed:
+        elif qa_idx >= 0 and terminal:
             active_states.pop((run_id, qa_idx), None)
 
     if completed:
@@ -765,6 +819,10 @@ def update():
     socketio.emit("state_update", data)
     socketio.emit("active_queue_update", {"run_id": run_id, "active": active_queue(run_id)})
     socketio.emit("runs_update", {"runs": list_runs()})
+    with _state_lock:
+        current_run_status = dict(run_status_by_run.get(run_id) or {})
+    if current_run_status:
+        socketio.emit("run_status_update", current_run_status)
     return jsonify({"status": "ok"})
 
 
@@ -776,6 +834,7 @@ def on_connect():
     if state:
         emit("state_update", state)
     emit("active_queue_update", {"run_id": run_id, "active": active_queue(run_id)})
+    emit("run_status_update", dict(run_status_by_run.get(run_id) or {}))
     latest_completed = latest_completed_by_run.get(run_id) or db_latest_completed(run_id)
     if latest_completed:
         emit("completed_update", latest_completed)
@@ -788,10 +847,11 @@ def on_connect():
 
 
 if __name__ == "__main__":
+    port = int(os.environ.get("DASHBOARD_PORT", "5000"))
     print("=" * 64)
-    print("  UrbanVideo-Bench Dashboard -> http://localhost:5000")
+    print(f"  UrbanVideo-Bench Dashboard -> http://localhost:{port}")
     print(f"  Default RUN_ID: {DEFAULT_RUN_ID}")
     print(f"  Default SQLite: {db_file_for(DEFAULT_RUN_ID)}")
     print(f"  已完成历史: {db_count(DEFAULT_RUN_ID)} 条")
     print("=" * 64)
-    socketio.run(app, host="0.0.0.0", port=5000, debug=False, allow_unsafe_werkzeug=True)
+    socketio.run(app, host="0.0.0.0", port=port, debug=False, allow_unsafe_werkzeug=True)
