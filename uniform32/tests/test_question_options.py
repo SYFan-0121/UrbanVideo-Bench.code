@@ -35,7 +35,7 @@ class QuestionOptionTests(unittest.TestCase):
     def test_explicit_answer_and_choice_formats(self):
         for count in range(2, 8):
             letter = chr(ord("A") + count - 1)
-            for label in ("Answer", "Choice", "Answer: Option", "Choice: Option"):
+            for label in ("Answer", "Choice", "Answer: Option", "Choice: Option", "Final Answer", "Final Answer: Option"):
                 for value in (letter, f"[{letter}]"):
                     response = f"Reasoning mentions option A.\n{label}: {value}\nConfidence: [5]"
                     with self.subTest(response=response):
@@ -44,7 +44,8 @@ class QuestionOptionTests(unittest.TestCase):
 
     def test_answer_labels_do_not_accept_prose_or_out_of_range_options(self):
         for response in ("Answer: A building", "Choice: A or B", "The answer is A.",
-                         "Answer: Option: [None]", "Answer: [D]", "Choice: Option: G", "a"):
+                         "Answer: Option: [None]", "Answer: [D]", "Choice: Option: G", "a",
+                         "Final Answer: A building", "Final Answer: Option: [D]"):
             with self.subTest(response=response):
                 self.assertIsNone(extract_option(response, 3))
 

@@ -4,7 +4,7 @@ import re
 
 # 只接受独立的答案行，兼容模型的 Answer: Option: [X] 等明确标签。
 _EXPLICIT_OPTION = re.compile(
-    r"(?im)^[ \t]*(?:Option[ \t]*:[ \t]*|(?:Answer|Choice)[ \t]*:[ \t]*(?:Option[ \t]*:[ \t]*)?)"
+    r"(?im)^[ \t]*(?:Option[ \t]*:[ \t]*|(?:(?:Final[ \t]+)?Answer|Choice)[ \t]*:[ \t]*(?:Option[ \t]*:[ \t]*)?)"
     r"(?:\[([A-G])[ \t]*\]|([A-G]))[ \t]*$"
 )
 _BARE_OPTION = re.compile(r"(?m)^[ \t]*(?:\[([A-G])[ \t]*\]|([A-G]))[ \t]*$")
