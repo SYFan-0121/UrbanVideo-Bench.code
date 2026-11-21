@@ -65,15 +65,19 @@ def sample_uniform32(video_path, n_frames=N_FRAMES):
         video.release()
 
 
-def answer_once(client, model, category, question, frames, collect_logprobs=False):
+def answer_once(client, model, category, question, frames, collect_logprobs=False, max_tokens=256):
     num_options = detect_num_options(question)
     content = [{"type": "text", "text": build_prompt(category, question, num_options)}]
     content.extend({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{frame}"}} for frame in frames)
     logprob_request = option_logprobs_request(client, num_options) if collect_logprobs else {}
     response = vlm_chat_completion(client, model, messages=[{"role": "user", "content": content}], timeout=120,
+                                   max_tokens=max_tokens,
                                    **logprob_request)
-    raw = response.choices[0].message.content
-    return extract_option(raw, num_options), raw, read_option_logprobs(response)
+    choice = response.choices[0]
+    raw = choice.message.content
+    generation = {"max_tokens": max_tokens, "finish_reason": choice.finish_reason,
+                  "completion_tokens": response.usage.completion_tokens if response.usage else None}
+    return extract_option(raw, num_options), raw, read_option_logprobs(response), generation
 
 
 def completed_mask(results):
@@ -81,8 +85,30 @@ def completed_mask(results):
     return results["Output"].fillna("").map(extract_option).notna()
 
 
-def load_results(questions, result_path, resume, run_id, n_frames=N_FRAMES):
-    """在结果入口统一核对题库和实验策略，拒绝混入其他实验。"""
+def validate_results(questions, results, run_id, n_frames):
+    """来源结果和续跑结果共用入口校验，拒绝混入其他题库或抽帧策略。"""
+    keys = ["video_id", "question_category", "question", "answer"]
+    if not results.index.equals(questions.index) or not results[keys].equals(questions[keys]):
+        raise ValueError("Resume dataset differs from the original questions")
+    if "RetrievalStrategy" not in results or "RunID" not in results:
+        raise ValueError("Resume file does not identify a uniform experiment")
+    if not results["RetrievalStrategy"].dropna().eq(strategy_name(n_frames)).all() or not results["RunID"].dropna().eq(run_id).all():
+        raise ValueError("Resume file belongs to a different strategy or RUN_ID")
+
+
+def select_retry_questions(questions, source_path, n_frames):
+    """只选来源 CSV 的无效答案题，保留原题号，原文件始终只读。"""
+    source = pd.read_csv(source_path, index_col=0)
+    run_ids = source["RunID"].dropna().unique()
+    if len(run_ids) != 1:
+        raise ValueError("Retry source must identify exactly one RUN_ID")
+    source_run_id = str(run_ids[0])
+    validate_results(questions, source, source_run_id, n_frames)
+    return questions.loc[~completed_mask(source)].copy(), source_run_id
+
+
+def load_results(questions, result_path, resume, run_id, n_frames=N_FRAMES, max_tokens=256, source_run_id=None):
+    """续跑仅跳过有效答案，并核对输出预算，防止同一结果混入不同推理条件。"""
     strategy = strategy_name(n_frames)
     if not resume:
         if result_path.exists():
@@ -90,18 +116,20 @@ def load_results(questions, result_path, resume, run_id, n_frames=N_FRAMES):
         results = questions.copy()
     else:
         results = pd.read_csv(result_path, index_col=0)
-        keys = ["video_id", "question_category", "question", "answer"]
-        if not results.index.equals(questions.index) or not results[keys].equals(questions[keys]):
-            raise ValueError("Resume dataset differs from the original questions")
-        if "RetrievalStrategy" not in results or "RunID" not in results:
-            raise ValueError("Resume file does not identify a uniform32 experiment")
-        if not results["RetrievalStrategy"].dropna().eq(strategy).all() or not results["RunID"].dropna().eq(run_id).all():
-            raise ValueError("Resume file belongs to a different strategy or RUN_ID")
+        validate_results(questions, results, run_id, n_frames)
+        # 旧均匀基准沿用原 256 上限；更换预算必须创建独立实验。
+        budget = results["MaxTokens"] if "MaxTokens" in results else pd.Series(256, index=results.index)
+        source = results["SourceRunID"].fillna("") if "SourceRunID" in results else pd.Series("", index=results.index)
+        if not budget.eq(max_tokens).all() or not source.eq(source_run_id or "").all():
+            raise ValueError("Resume token budget or source differs; create a separate retry run")
     defaults = {"Output": None, "RawOutput": None, "RetrievalStrategy": strategy,
-                "RetrievalMeta": None, "RunID": run_id, "Error": None, "logprob_option": None}
+                "RetrievalMeta": None, "RunID": run_id, "Error": None, "logprob_option": None,
+                "SourceRunID": source_run_id, "FinishReason": None}
+    if "MaxTokens" not in results:
+        results["MaxTokens"] = max_tokens
     if "LogprobEnabled" not in results:
         results["LogprobEnabled"] = not resume
-    for name in ("STRIVE", "ImagesSent", "ElapsedSeconds"):
+    for name in ("STRIVE", "ImagesSent", "ElapsedSeconds", "CompletionTokens"):
         if name not in results:
             results[name] = float("nan")
     for name, default in defaults.items():
@@ -130,7 +158,7 @@ def emit_progress(payload):
         print(f"[dashboard] update skipped: {error}", flush=True)
 
 
-def run_benchmark(results, result_path, video_dir, client, model, run_id, n_frames=N_FRAMES):
+def run_benchmark(results, result_path, video_dir, client, model, run_id, n_frames=N_FRAMES, max_tokens=256):
     strategy = strategy_name(n_frames)
     collect_logprobs = bool(results["LogprobEnabled"].iloc[0])
     done = completed_mask(results)
@@ -144,7 +172,7 @@ def run_benchmark(results, result_path, video_dir, client, model, run_id, n_fram
                 "processed_questions": processed, "pending_questions": len(results) - processed}
 
     emit_progress({"run_id": run_id, **run_status("running")})
-    print(f"Uniform baseline: up to {n_frames} frames; all frames for short videos; no watermark; one answer call; pending={len(pending)}", flush=True)
+    print(f"Uniform baseline: up to {n_frames} frames; all frames for short videos; no watermark; one answer call; max_tokens={max_tokens}; pending={len(pending)}", flush=True)
     for index in pending:
         row = results.loc[index]
         video_path = video_dir / str(row["video_id"])
@@ -164,8 +192,8 @@ def run_benchmark(results, result_path, video_dir, client, model, run_id, n_fram
             frames, retrieval = sample_uniform32(video_path, n_frames)
             emit_progress({**payload, "stage": f"已抽取 {len(frames)} 帧，等待模型回答", "frames": frames})
             images_sent = len(frames)
-            option, raw, logprobs = answer_once(client, model, row["question_category"], row["question"],
-                                                frames, collect_logprobs)
+            option, raw, logprobs, generation = answer_once(client, model, row["question_category"], row["question"],
+                                                           frames, collect_logprobs, max_tokens)
         except Exception as error:
             # 单题失败继续后续题；失败原因保留在 CSV，续跑时重新处理该题。
             results.at[index, "Error"] = str(error)
@@ -180,13 +208,18 @@ def run_benchmark(results, result_path, video_dir, client, model, run_id, n_fram
             if collect_logprobs:
                 results.at[index, "logprob_option"] = json.dumps(scores)
             results.at[index, "RunID"] = run_id
-            results.at[index, "Error"] = None if option else "No valid answer extracted"
+            error = None if option else ("Output truncated at token limit" if generation["finish_reason"] == "length" else "No valid answer extracted")
+            results.at[index, "Error"] = error
+            results.at[index, "MaxTokens"] = max_tokens
+            results.at[index, "CompletionTokens"] = generation["completion_tokens"]
+            results.at[index, "FinishReason"] = generation["finish_reason"]
             if option:
                 processed += 1
                 correct += int(option == row["answer"])
             print(f"[QA #{index}] answer={option}; processed={processed}; correct={correct}", flush=True)
             emit_progress({**payload, "model_answer": option, "frames": frames, "retrieval": retrieval,
-                           "logprob_option": scores, "status": "completed" if option else "failed",
+                           "logprob_option": scores, "generation": generation, "error": error,
+                           "status": "completed" if option else "failed",
                            "total_processed": processed, "correct_count": correct,
                            "accuracy": correct / processed if processed else 0, "retry_count": 0,
                            **run_status("running")})
@@ -205,23 +238,35 @@ def main():
     parser.add_argument("--data-dir", type=Path, default=Path("dataset"))
     parser.add_argument("--result-dir", type=Path, default=Path("result"))
     parser.add_argument("--n-frames", type=int, default=N_FRAMES, metavar="N", help="Frame budget, 2–64 (default: 32)")
+    parser.add_argument("--max-tokens", type=int, default=256, help="Output token limit, 1–1024 (default: 256)")
+    parser.add_argument("--retry-from", type=Path, help="Read failed questions from an original CSV into a separate run")
     args = parser.parse_args()
     if not 2 <= args.n_frames <= 64:
         parser.error("--n-frames must be between 2 and 64")
+    if not 1 <= args.max_tokens <= 1024:
+        parser.error("--max-tokens must be between 1 and 1024")
     run_id = safe_name(args.run_id or f"uniform{args.n_frames}_{datetime.now():%Y%m%d_%H%M%S}")
     questions = pd.read_parquet(args.data_dir / "MCQ.parquet")
     required = {"video_id", "question_category", "question", "answer"}
     if not required.issubset(questions.columns) or questions[list(required)].isna().any().any():
         raise ValueError("Question dataset requires nonempty video_id, question_category, question and answer")
+    source_run_id = None
+    if args.retry_from:
+        questions, source_run_id = select_retry_questions(questions, args.retry_from, args.n_frames)
+        if run_id == source_run_id:
+            parser.error("--retry-from requires a new RUN_ID to preserve the original experiment")
+    if questions.empty:
+        print("No pending questions; nothing to run", flush=True)
+        return
     client, model, provider = create_vlm_client()
     args.result_dir.mkdir(parents=True, exist_ok=True)
     result_path = args.result_dir / f"{safe_name(model)}_{run_id}_output.csv"
-    results = load_results(questions, result_path, args.resume, run_id, args.n_frames)
+    results = load_results(questions, result_path, args.resume, run_id, args.n_frames, args.max_tokens, source_run_id)
     (args.result_dir / "last_run_id.txt").write_text(run_id + "\n", encoding="ascii")
     print(f"RUN_ID={run_id}\nProvider={provider}; model={model}\nResult CSV={result_path}", flush=True)
     save_results(results, result_path)
     started = time.monotonic()
-    run_benchmark(results, result_path, args.data_dir / "videos", client, model, run_id, args.n_frames)
+    run_benchmark(results, result_path, args.data_dir / "videos", client, model, run_id, args.n_frames, args.max_tokens)
     print(f"Finished in {time.monotonic() - started:.1f}s; valid answers={int(completed_mask(results).sum())}/{len(results)}", flush=True)
 
 

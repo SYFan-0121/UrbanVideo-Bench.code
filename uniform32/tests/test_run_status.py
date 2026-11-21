@@ -90,3 +90,13 @@ class RunStatusTests(unittest.TestCase):
             })
             self.assertEqual(self.server.active_queue(self.run_id), [])
         self.assertEqual(self.server.db_count(self.run_id), 0)
+
+    def test_history_preserves_generation_metadata_and_failure_stage(self):
+        generation = {"max_tokens": 1024, "completion_tokens": 300, "finish_reason": "stop"}
+        with patch.object(self.server, "save_history_jsonl_compat"):
+            self.client.post("/update", json={"run_id": self.run_id, "qa_idx": 61,
+                                               "model_answer": "B", "generation": generation})
+        item = self.client.get(f"/history/61?run_id={self.run_id}").get_json()
+        self.assertEqual(item["generation"], generation)
+        self.assertEqual(self.server.infer_stage({"status": "failed", "generation": {"finish_reason": "length"}}),
+                         "输出截断，待重试")

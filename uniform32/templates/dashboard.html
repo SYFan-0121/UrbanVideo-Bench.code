@@ -540,6 +540,10 @@ function renderQA(d) {
   const correct = normalizeOption(d.correct_answer);
   const model = normalizeOption(d.model_answer);
   const isHit = Boolean(correct && model && correct === model);
+  const generation = d.generation;
+  const failedText = generation?.finish_reason === 'length'
+    ? '输出达到 token 上限，未生成有效答案' : '请求失败或未生成有效答案';
+  const answerStatus = d.status === 'failed' ? failedText : '等待模型回答';
   const optionsHtml = parsed.options.map(opt => {
     let cls = '';
     if (correct && opt.key === correct) cls += ' correct';
@@ -551,7 +555,8 @@ function renderQA(d) {
     <div class="question-meta"><span class="badge">${esc(d.category || '-')}</span><span class="badge">${esc(d.video_id || '-')}</span><span class="badge">${esc(d.retrieval_strategy || strategyFromData(d) || '-')}</span></div>
     <div class="question-text">${esc(parsed.stem)}</div>
     <div class="options">${optionsHtml || '<div class="empty">未解析到选项</div>'}</div>
-    ${model ? `<div class="verdict ${isHit ? 'ok' : 'bad'}">模型选择 ${esc(model || '-')}，正确答案 ${esc(correct || '-')}，${isHit ? '本题回答正确' : '本题回答错误'}</div>` : '<p class="answer-status" role="status">等待模型回答</p>'}
+    ${model ? `<div class="verdict ${isHit ? 'ok' : 'bad'}">模型选择 ${esc(model || '-')}，正确答案 ${esc(correct || '-')}，${isHit ? '本题回答正确' : '本题回答错误'}</div>` : `<p class="answer-status" role="status">${esc(answerStatus)}</p>`}
+    ${generation ? `<div class="kv" style="margin-top:14px"><label>生成 token / 上限</label><span>${esc(generation.completion_tokens ?? '—')} / ${esc(generation.max_tokens)}</span><label>结束原因</label><span>${esc(generation.finish_reason ?? '—')}</span></div>` : ''}
     ${renderOptionLogprobs(d.logprob_option)}
   `;
 }
@@ -683,6 +688,7 @@ function formatEvidenceMix(mix) {
 }
 function inferStage(d) {
   if (!d || !Object.keys(d).length) return '等待数据';
+  if (d.status === 'failed') return d.generation?.finish_reason === 'length' ? '输出截断，待重试' : '请求或答案无效，待重试';
   if (d.model_answer) return `最新题目已完成 #${d.qa_idx ?? '-'}`;
   const strategy = d.retrieval_strategy || strategyFromData(d) || '';
   if (String(strategy).startsWith('agentic_retrieval')) {

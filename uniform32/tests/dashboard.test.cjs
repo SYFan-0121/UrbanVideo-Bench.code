@@ -114,3 +114,21 @@ test('an empty active queue with failed questions shows stopped, not completed',
   context.renderRunStatus();
   assert.equal(elements['run-status'].textContent, '已停止，待续跑 5337/5355');
 });
+
+test('truncated output is shown as failed with its actual token usage', () => {
+  const data = {qa_idx: 61, question: screenshotQuestion, status: 'failed',
+    generation: {max_tokens: 1024, completion_tokens: 1024, finish_reason: 'length'}};
+  context.renderQA(data);
+  assert.match(elements['qa-body'].innerHTML, /输出达到 token 上限，未生成有效答案/);
+  assert.match(elements['qa-body'].innerHTML, /1024 \/ 1024/);
+  assert.doesNotMatch(elements['qa-body'].innerHTML, /等待模型回答/);
+  assert.equal(context.inferStage(data), '输出截断，待重试');
+});
+
+test('invalid answer format is distinguished from output truncation', () => {
+  const data = {qa_idx: 61, question: screenshotQuestion, status: 'failed',
+    generation: {max_tokens: 1024, completion_tokens: 31, finish_reason: 'stop'}};
+  context.renderQA(data);
+  assert.match(elements['qa-body'].innerHTML, /请求失败或未生成有效答案/);
+  assert.doesNotMatch(elements['qa-body'].innerHTML, /输出达到 token 上限/);
+});

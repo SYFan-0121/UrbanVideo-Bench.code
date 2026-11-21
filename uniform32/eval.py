@@ -91,6 +91,16 @@ def build_evaluation_tables(df):
             {"Metric": "Invalid or Missing Outputs", "Value": total_questions - total_evaluated},
         ]
     )
+    metadata = []
+    if "MaxTokens" in results:
+        metadata.append({"Metric": "Maximum Output Tokens", "Value": ", ".join(map(str, results["MaxTokens"].dropna().unique()))})
+    if "SourceRunID" in results and results["SourceRunID"].notna().any():
+        metadata.extend([
+            {"Metric": "Experiment Scope", "Value": "Supplemental retry of failed questions only; separate from the original baseline"},
+            {"Metric": "Source RunID", "Value": ", ".join(results["SourceRunID"].dropna().unique())},
+        ])
+    if metadata:
+        summary_df = pd.concat([summary_df, pd.DataFrame(metadata)], ignore_index=True)
 
     detail_columns = [
         col
@@ -106,6 +116,11 @@ def build_evaluation_tables(df):
             "Is_Correct",
             "RetrievalStrategy",
             "RunID",
+            "SourceRunID",
+            "MaxTokens",
+            "CompletionTokens",
+            "FinishReason",
+            "Error",
             "STRIVE",
             "RetryCount",
             "ImagesSent",

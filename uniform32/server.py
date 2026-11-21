@@ -395,6 +395,8 @@ def queue_item(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def infer_stage(item: dict[str, Any], frame_count: int = 0) -> str:
+    if item.get("status") == "failed":
+        return "输出截断，待重试" if (item.get("generation") or {}).get("finish_reason") == "length" else "请求或答案无效，待重试"
     if item.get("stage"):
         return str(item.get("stage"))
     if item.get("model_answer"):
@@ -448,6 +450,7 @@ def row_to_item(row: sqlite3.Row, include_details: bool = False) -> dict[str, An
     if include_details:
         payload = _json_loads(row["raw_json"], {}) or {}
         item["logprob_option"] = payload.get("logprob_option")
+        item["generation"] = payload.get("generation")
         retrieval = (item["strive"] or {}).get("retrieval") or payload.get("retrieval")
         if retrieval:
             item["retrieval_summary"] = _compact_retrieval(retrieval)
