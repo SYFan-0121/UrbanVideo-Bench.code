@@ -204,18 +204,3 @@ python launch.py run_uniform32.py --run-id uniform32_experiment_name
 
 Run `python launch.py eval.py <result.csv>` inside the experiment directory. Each directory's `result/` holds only that experiment family's CSV, Excel reports and dashboard history. Model service setup is shared under `deployment/`.
 
-## Citation
-
-If you use this project in your research, please cite the following paper:
-
-```
-@misc{zhao2025urbanvideobench,
-      title={UrbanVideo-Bench: Benchmarking Vision-Language Models on Embodied Intelligence with Video Data in Urban Spaces}, 
-      author={Baining Zhao and Jianjie Fang and Zichao Dai and Ziyou Wang and Jirong Zha and Weichen Zhang and Chen Gao and Yue Wang and Jinqiang Cui and Xinlei Chen and Yong Li},
-      year={2025},
-      eprint={2503.06157},
-      archivePrefix={arXiv},
-      primaryClass={cs.CV},
-      url={https://arxiv.org/abs/2503.06157}, 
-}
-```
