@@ -101,14 +101,6 @@ python launch.py run_uniform32.py --run-id qwen25vl7b_uniform32_baseline --resum
 
 Agentic uses a 16-frame base answer budget; STRIVE retries can increase this to 24 or 32 frames. The uniform baseline uses up to 32 frames. Fixed versions are documented in [`deployment/CODE_VERSIONS.md`](deployment/CODE_VERSIONS.md).
 
-## News
-🎉 Accepted as an oral presentation at ACL 2025!
-
-✅ Dataset Upload
-
-✅ Dataset generation code
-
-✅ Example code for running the benchmark with Video-LLMs
 
 ## Dataset generation
 The pipeline includes four steps: video curation, MCQ generation, blind filtering, and human refinement. 
@@ -211,11 +203,6 @@ python launch.py run_uniform32.py --run-id uniform32_experiment_name
 ### Evaluation
 
 Run `python launch.py eval.py <result.csv>` inside the experiment directory. Each directory's `result/` holds only that experiment family's CSV, Excel reports and dashboard history. Model service setup is shared under `deployment/`.
-
-## Acknowledgements
-
-We would like to express our sincere gratitude to [ZhanxyR](https://github.com/ZhanxyR) for the valuable contribution to the VLMEvalKit library in the [project](https://github.com/ZhanxyR/UrbanVideo-to-tsv), which has further improved the usability of this project. Thank you for your efforts and dedication!
-
 
 ## Citation
 
